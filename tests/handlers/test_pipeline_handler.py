@@ -92,16 +92,70 @@ class TestGetCurrentPipeline:
         assert "merge_requests" in " ".join(call_args)
 
     @patch("projctl.handlers.pipeline_handler.PipelineHandler._run_glab_command")
-    def test_get_current_pipeline_no_mr(self, mock_run_glab: Mock, new_config_path: Path) -> None:
-        """No MR found for branch raises PlatformError."""
+    def test_get_current_pipeline_no_mr_falls_back_to_ref(
+        self, mock_run_glab: Mock, new_config_path: Path
+    ) -> None:
+        """A branch with no MR resolves through its own pipelines."""
         config = Config(new_config_path)
         handler = PipelineHandler(config)
 
-        # Mock empty MR response
-        mock_run_glab.return_value = "[]"
+        pipelines_data = [
+            {"id": 9001, "status": "success", "ref": "master"},
+            {"id": 8000, "status": "failed", "ref": "master"},
+        ]
+        # First call: no MRs for the branch. Second: the ref's own pipelines.
+        mock_run_glab.side_effect = [json.dumps([]), json.dumps(pipelines_data)]
 
-        with pytest.raises(PlatformError, match="No merge request found"):
-            handler.get_current_pipeline("feature/test")
+        pipeline = handler.get_current_pipeline("master")
+
+        # Newest first, so the head of the list is the one to debug.
+        assert pipeline["id"] == 9001
+        assert pipeline["status"] == "success"
+        ref_endpoint = mock_run_glab.call_args_list[1][0][0][1]
+        assert "pipelines?ref=master" in ref_endpoint
+        assert "order_by=id&sort=desc" in ref_endpoint
+
+    @patch("projctl.handlers.pipeline_handler.PipelineHandler._run_glab_command")
+    def test_get_current_pipeline_no_mr_and_no_pipeline(
+        self, mock_run_glab: Mock, new_config_path: Path
+    ) -> None:
+        """No MR and no pipeline names the branch, and does not demand an MR."""
+        config = Config(new_config_path)
+        handler = PipelineHandler(config)
+
+        mock_run_glab.side_effect = [json.dumps([]), json.dumps([])]
+
+        with pytest.raises(PlatformError) as excinfo:
+            handler.get_current_pipeline("no-such-branch")
+
+        message = str(excinfo.value)
+        assert "no-such-branch" in message
+        # Telling someone to open an MR for master was the old advice and the
+        # reason this path existed; it must not come back.
+        assert "Create an MR first" not in message
+
+    @patch("projctl.handlers.pipeline_handler.PipelineHandler._run_glab_command")
+    def test_get_current_pipeline_mr_head_pipeline_wins(
+        self, mock_run_glab: Mock, new_config_path: Path
+    ) -> None:
+        """An MR's head_pipeline is used without a second lookup."""
+        config = Config(new_config_path)
+        handler = PipelineHandler(config)
+
+        mr_data = [
+            {
+                "iid": 123,
+                "source_branch": "feature/test",
+                "head_pipeline": {"id": 555, "status": "running"},
+            }
+        ]
+        mock_run_glab.return_value = json.dumps(mr_data)
+
+        pipeline = handler.get_current_pipeline("feature/test")
+
+        assert pipeline["id"] == 555
+        # One call only: the ref lookup must not run when the MR already answered.
+        assert mock_run_glab.call_count == 1
 
     @patch("projctl.handlers.pipeline_handler.PipelineHandler._run_glab_command")
     def test_get_current_pipeline_no_pipeline(

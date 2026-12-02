@@ -115,69 +115,88 @@ class PipelineHandler:
         encoded_project = urllib.parse.quote(project_id, safe="")
         encoded_branch = urllib.parse.quote(branch, safe="")
 
-        # Find MR for this branch
+        # An MR's head_pipeline is asked for first because it is the pipeline GitLab
+        # itself treats as current for that MR, including merge-result pipelines that
+        # `pipelines?ref=` never reports. A branch without an MR still has pipelines
+        # of its own -- master, a tag build, a branch whose MR already merged -- so a
+        # missing MR narrows this lookup instead of ending it.
         api_endpoint = f"projects/{encoded_project}/merge_requests?source_branch={encoded_branch}"
 
         try:
             output = self._run_glab_command(["api", api_endpoint])
             mrs = json.loads(output) if output else []
 
-            if not mrs:
-                raise PlatformError(
-                    f"No merge request found for branch '{branch}'. "
-                    f"Create an MR first or check branch name."
-                )
+            mr_iid = None
+            if mrs:
+                # The first entry is the most recent MR for this source branch.
+                mr = mrs[0]
+                mr_iid = mr.get("iid")
+                logger.debug("Found MR !%s for branch %s", mr_iid, branch)
 
-            # Get the first (most recent) MR
-            mr = mrs[0]
-            mr_iid = mr.get("iid")
-            logger.debug("Found MR !%s for branch %s", mr_iid, branch)
-
-            # Get pipeline from MR (preferred method)
-            pipeline = mr.get("head_pipeline")
-            if pipeline:
-                logger.info(
-                    "Found pipeline #%s with status: %s",
-                    pipeline.get("id"),
-                    pipeline.get("status"),
-                )
-                return pipeline  # type: ignore[no-any-return]
-
-            # MR has no pipeline - try to find pipelines directly for this branch
-            logger.debug(
-                "MR !%s has no pipeline, searching project pipelines for branch %s", mr_iid, branch
-            )
-            pipelines_endpoint = (
-                f"projects/{encoded_project}/pipelines?ref={encoded_branch}&order_by=id&sort=desc"
-            )
-
-            try:
-                pipelines_output = self._run_glab_command(["api", pipelines_endpoint])
-                pipelines = json.loads(pipelines_output) if pipelines_output else []
-
-                if pipelines:
-                    # Return the most recent pipeline
-                    pipeline = pipelines[0]
+                pipeline = mr.get("head_pipeline")
+                if pipeline:
                     logger.info(
-                        "Found pipeline #%s with status: %s (not attached to MR)",
+                        "Found pipeline #%s with status: %s",
                         pipeline.get("id"),
                         pipeline.get("status"),
                     )
-                    return pipeline  # type: ignore[no-any-return]
-            except (PlatformError, json.JSONDecodeError) as err:
-                logger.debug("Failed to fetch project pipelines: %s", err)
+                    return pipeline  # type: ignore[no-any-return]  # json.loads -> Any
+            else:
+                logger.debug("No MR for branch %s; looking the ref up directly", branch)
 
-            # No pipeline found anywhere
+            pipeline = self._find_latest_pipeline_for_ref(encoded_project, encoded_branch)
+            if pipeline:
+                logger.info(
+                    "Found pipeline #%s with status: %s (by ref, not via an MR)",
+                    pipeline.get("id"),
+                    pipeline.get("status"),
+                )
+                return pipeline
+
+            # Both paths are exhausted; say which one the caller actually has, since
+            # "create an MR" is the wrong advice for a branch that never needs one.
+            if mr_iid is not None:
+                raise PlatformError(
+                    f"No pipeline found for branch '{branch}'. "
+                    f"MR !{mr_iid} exists but has no pipeline. "
+                    f"Push commits to trigger CI or run pipeline manually in GitLab."
+                )
             raise PlatformError(
-                f"No pipeline found for branch '{branch}'. "
-                f"MR !{mr_iid} exists but has no pipeline. "
-                f"Push commits to trigger CI or run pipeline manually in GitLab."
+                f"No pipeline found for branch '{branch}', and it has no merge request. "
+                f"Check the branch name, or push commits to trigger CI."
             )
 
         except json.JSONDecodeError as err:
             error_msg = f"Failed to parse API response: {err}"
             logger.error(error_msg)
             raise PlatformError(error_msg) from err
+
+    def _find_latest_pipeline_for_ref(
+        self, encoded_project: str, encoded_branch: str
+    ) -> Optional[Dict[str, Any]]:
+        """Return the newest pipeline for a git ref, independent of any merge request.
+
+        Args:
+            encoded_project: URL-encoded project path.
+            encoded_branch: URL-encoded branch name.
+
+        Returns:
+            The most recent pipeline dict, or None when the ref has none.
+        """
+        endpoint = (
+            f"projects/{encoded_project}/pipelines?ref={encoded_branch}&order_by=id&sort=desc"
+        )
+
+        try:
+            output = self._run_glab_command(["api", endpoint])
+            pipelines = json.loads(output) if output else []
+        except (PlatformError, json.JSONDecodeError) as err:
+            # A ref with no pipelines and an endpoint that will not answer are the
+            # same answer here; the caller raises naming the branch either way.
+            logger.debug("Failed to fetch pipelines for ref: %s", err)
+            return None
+
+        return pipelines[0] if pipelines else None  # type: ignore[no-any-return]  # loads -> Any
 
     def _fetch_pipeline_jobs(self, pipeline_id: int) -> List[Dict[str, Any]]:
         """Fetch every job in a pipeline, whatever its status.
