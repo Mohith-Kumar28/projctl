@@ -193,9 +193,9 @@ class PlanningSyncHandler:
         self.config = config
         self.dry_run = dry_run
 
-        # Auto-detect repository and planning folder
-        self.repo_name = self._detect_repo_name()
+        # repo_name is derived from repo_root so the two cost one git call, not two.
         self.repo_root = self._get_repo_root()
+        self.repo_name = self.repo_root.name
 
         # Get Google Drive base from config
         planning_sync = getattr(config, "planning_sync", {})
@@ -257,27 +257,20 @@ class PlanningSyncHandler:
     def _get_repo_root(self) -> Path:
         """Get the git repository root directory.
 
+        Resolves to the main checkout's root from a linked worktree
+        (require_main_checkout=True): every value this derives — repo_name,
+        planning_path, gdrive_repo_path, the memory path — is persisted to
+        Google Drive by push(), so a worktree-named value would mis-target
+        that push rather than fail the command that made it.
+
         Returns:
             Path to repository root.
 
         Raises:
-            PlatformError: If not in a git repository, or git is not installed.
+            PlatformError: If not in a git repository, git is not installed,
+                or (from a worktree) no main checkout is derivable.
         """
-        return get_repo_root(context="Planning sync")
-
-    def _detect_repo_name(self) -> str:
-        """Detect current git repository name.
-
-        Uses the repository directory name as the identifier.
-
-        Returns:
-            Repository name.
-
-        Raises:
-            PlatformError: If not in a git repository.
-        """
-        repo_root = self._get_repo_root()
-        return repo_root.name
+        return get_repo_root(context="Planning sync", require_main_checkout=True)
 
     def _get_planning_path(self) -> Path:
         """Get planning folder path (./planning/ from repo root).

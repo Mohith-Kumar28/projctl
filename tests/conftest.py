@@ -1,6 +1,7 @@
 """Shared pytest fixtures for projctl tests."""
 
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, Mock
@@ -9,6 +10,35 @@ import pytest
 import yaml
 
 from projctl.config import Config
+
+
+def _git_init_committed(repo: Path) -> None:
+    """Init a real git repo with one commit — `git worktree add -b` needs a
+    ref to branch from, so an empty repo cannot host a worktree."""
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True
+    )
+    (repo / "README.md").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+
+def _git_worktree_add(repo: Path, worktree: Path, branch: str) -> None:
+    """Attach a linked worktree to `repo` on a new branch."""
+    subprocess.run(
+        ["git", "worktree", "add", "-q", str(worktree), "-b", branch],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
 
 
 @pytest.fixture(autouse=True, scope="session")

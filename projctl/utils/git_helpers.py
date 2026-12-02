@@ -1,11 +1,14 @@
 """Git repository utilities."""
 
+import logging
 import subprocess
 from pathlib import Path
 import urllib.parse
 from typing import Optional, Tuple
 
 from ..exceptions import PlatformError
+
+logger = logging.getLogger(__name__)
 
 
 def extract_path_from_url(url: str) -> str:
@@ -224,24 +227,56 @@ def get_gitlab_base_url() -> str:
     return ""
 
 
-def get_repo_root(cwd: Optional[Path] = None, *, context: str = "this command") -> Path:
+def get_repo_root(
+    cwd: Optional[Path] = None,
+    *,
+    context: str = "this command",
+    require_main_checkout: bool = False,
+) -> Path:
     """Resolve the enclosing git repository's root directory.
+
+    From a linked worktree this resolves to the *main checkout's* root
+    rather than the worktree's own: a worktree and its
+    main checkout share one `--git-common-dir`, and the main root is that
+    directory's parent — but only where the common dir is itself a `.git`
+    directory. A bare repository reports `--git-dir` and `--git-common-dir`
+    equal, so it never reaches that check; a `--separate-git-dir` checkout's
+    common dir is not named `.git`, so it fails it, and `require_main_checkout`
+    decides what happens then.
 
     Args:
         cwd: Directory to resolve from; None uses the process's own.
         context: Names the caller in every error message, e.g. "Planning sync"
             or "'projctl search docs'".
+        require_main_checkout: When the two values differ but no main
+            checkout is derivable, raise instead of falling back to this
+            work tree's own `--show-toplevel`. Set by callers that persist
+            the resolved root (e.g. a Google Drive target folder), since a
+            silently wrong value there outlives the command that produced it;
+            callers that only read stay with the fallback.
 
     Returns:
-        Path to the repository root, as git reports it.
+        Path to the repository root: the main checkout's root from a linked
+        worktree whose common dir is derivable, or `--show-toplevel`
+        everywhere else (a main checkout, a bare repository, or — unless
+        require_main_checkout — a worktree with no derivable main checkout).
 
     Raises:
-        PlatformError: If git is not installed, `cwd` is not inside a work
-            tree, or git returned an empty path.
+        PlatformError: git is not installed, `cwd` is not inside a work
+            tree, git returned fewer values than requested, `--show-toplevel`
+            came back empty, or (require_main_checkout) the common dir is not
+            a `.git` directory so no main checkout can be derived from it.
     """
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            [
+                "git",
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+                "--show-toplevel",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -251,9 +286,38 @@ def get_repo_root(cwd: Optional[Path] = None, *, context: str = "this command") 
         raise PlatformError(f"git executable not found on PATH — {context} requires git.") from err
     if result.returncode != 0:
         raise PlatformError(f"Not in a git repository. {context} requires git.")
-    toplevel = result.stdout.strip()
+
+    # splitlines() rather than strip().split("\n") — a genuinely empty
+    # --show-toplevel line (the "no path" case below) must still count as
+    # one returned value, not vanish along with a stripped trailing newline.
+    values = result.stdout.splitlines()
+    if len(values) < 3:
+        raise PlatformError(
+            f"'git rev-parse' returned {len(values)} value(s), expected 3 "
+            "(--git-dir, --git-common-dir, --show-toplevel)."
+        )
+    git_dir, git_common_dir, toplevel = values[0], values[1], values[2]
     if not toplevel:
         raise PlatformError("'git rev-parse --show-toplevel' returned no path")
+
+    if git_dir == git_common_dir:
+        # Main checkout, or a bare repository — both report the two equal.
+        return Path(toplevel)
+
+    common_dir_path = Path(git_common_dir)
+    if common_dir_path.name == ".git":
+        return common_dir_path.parent
+
+    if require_main_checkout:
+        raise PlatformError(
+            f"{context}: cannot derive a main checkout from git-common-dir " f"{git_common_dir!r}."
+        )
+    logger.debug(
+        "get_repo_root: git-common-dir %s is not a .git directory — "
+        "falling back to --show-toplevel %s",
+        git_common_dir,
+        toplevel,
+    )
     return Path(toplevel)
 
 

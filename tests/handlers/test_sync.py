@@ -8,6 +8,8 @@ import hashlib
 import inspect
 import io
 import os
+import re
+import shutil
 import subprocess
 import textwrap
 from contextlib import redirect_stdout
@@ -34,6 +36,33 @@ from projctl.handlers.sync import (
     _is_timestamp_or_perms_only,
     _parse_itemize_line,
 )
+from tests.conftest import _git_init_committed, _git_worktree_add
+
+
+@pytest.fixture()
+def worktree_sync_env(tmp_path: Path):
+    """A real main checkout plus a real linked `git worktree add`, with
+    `planning/` and the Google Drive config only in the main checkout — the
+    situation this resolver exists for, since `planning/*` is gitignored and
+    a fresh worktree therefore has no planning/ tree of its own.
+
+    Returns (main_checkout, planning_path, worktree_path, gdrive_base, config).
+    """
+    repo = tmp_path / "repo"
+    _git_init_committed(repo)
+
+    planning = repo / "planning"
+    planning.mkdir()
+
+    worktree = tmp_path / "wt"
+    _git_worktree_add(repo, worktree, "wt-branch")
+
+    gdrive_base = tmp_path / "gdrive"
+    gdrive_base.mkdir()
+    config = _make_config(tmp_path, gdrive_base)
+
+    return repo, planning, worktree, gdrive_base, config
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -158,11 +187,35 @@ class TestRepoRootAdoptionSite:
         repo.mkdir()
         config = _make_config(tmp_path, tmp_path / "gdrive")
         with patch("projctl.utils.git_helpers.subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=f"{repo}\n", stderr="")
+            # A main checkout: --git-dir and --git-common-dir equal.
+            mock_run.return_value = MagicMock(
+                returncode=0, stdout=f"{repo}/.git\n{repo}/.git\n{repo}\n", stderr=""
+            )
             handler = PlanningSyncHandler(config)
 
         assert handler.repo_root == repo
         assert handler.repo_name == "elsewhere-repo"
+
+    def test_construction_from_a_worktree_with_no_derivable_main_checkout_raises(
+        self, tmp_path: Path
+    ) -> None:
+        """sync.py's _get_repo_root() passes require_main_checkout=True, so a
+        worktree whose main checkout is not derivable (--separate-git-dir
+        shape) fails construction instead of persisting a Drive folder named
+        for the worktree. An ordinary linked worktree resolves fine — only
+        this one underivable shape raises. The match is anchored to the quoted
+        git-common-dir phrase, not a bare substring — the stubbed git-dir has
+        the common dir as a strict prefix, so a message naming the git dir
+        instead would also pass a bare match."""
+        config = _make_config(tmp_path, tmp_path / "gdrive")
+        with patch("projctl.utils.git_helpers.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(
+                returncode=0,
+                stdout="/elsewhere/mygit/worktrees/wt\n/elsewhere/mygit\n/work/tree\n",
+                stderr="",
+            )
+            with pytest.raises(PlatformError, match=r"git-common-dir '/elsewhere/mygit'"):
+                PlanningSyncHandler(config)
 
 
 class TestParseItemizeLine:
@@ -827,6 +880,27 @@ class TestStatusIntegration:
         # The mtime-only note must appear because size is identical.
         assert "differ only in timestamp or permissions" in output
 
+    def test_mirrored_file_mtime_one_second_ahead_reports_diverged(self, sync_env) -> None:
+        """A mirror copy whose mtime lands one whole second after its
+        source's straddles rsync's whole-second quick-check boundary and must
+        still classify as diverged, not remote-ahead. This is the race
+        test_readonly_parametric's mirror loop used to be exposed to before
+        it switched from dst.write_bytes(src.read_bytes()) to shutil.copy2:
+        any mirror copy that does not preserve mtime is only deterministic
+        while the build and the copy land in the same wall-clock second."""
+        handler, planning, gdrive_repo = sync_env
+        gdrive_repo.mkdir(parents=True)
+        content = "identical content\n"
+        local_file = planning / "straddle.md"
+        remote_file = gdrive_repo / "straddle.md"
+        local_file.write_text(content, encoding="utf-8")
+        shutil.copy2(local_file, remote_file)
+        remote_stat = remote_file.stat()
+        os.utime(str(remote_file), (remote_stat.st_atime, remote_stat.st_mtime + 1))
+
+        output = self._run_status(handler)
+        assert output.splitlines()[0] == "STATUS: diverged"
+
     def test_nested_ds_store_excluded(self, sync_env) -> None:
         """Nested .DS_Store is excluded; identical useful content → in-sync."""
         handler, planning, gdrive_repo = sync_env
@@ -1021,13 +1095,22 @@ class TestStatusIntegration:
 
         # Mirror to remote and then apply drift.
         if drift_state != "local-ahead":
-            # Copy planning → gdrive_repo so remote is not empty.
+            # Copy planning → gdrive_repo so remote is not empty. copy2 (not
+            # write_bytes) preserves mtime: rsync's quick check compares size
+            # plus mtime at whole-second granularity, so a copy that does not
+            # preserve mtime is only deterministic while the build and the
+            # mirror land in the same wall-clock second.
             gdrive_repo.mkdir(parents=True)
             for src in planning.rglob("*"):
                 if src.is_file():
                     dst = gdrive_repo / src.relative_to(planning)
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(src.read_bytes())
+                    shutil.copy2(src, dst)
+                    # Pin copy2's mtime preservation here: a revert to
+                    # write_bytes must red on the very next run, not on a
+                    # wall-clock second boundary the drift assertion below
+                    # only crosses intermittently.
+                    assert dst.stat().st_mtime == src.stat().st_mtime
 
         if drift_state == "local-ahead":
             _write_file(planning / "local_extra.md", "extra")
@@ -2125,3 +2208,162 @@ class TestRsyncInplace:
             "rsync must pass --inplace; without it the temp-file+rename makes the Drive "
             "client create a duplicate object instead of a new revision"
         )
+
+
+# ---------------------------------------------------------------------------
+# Integration tests — get_repo_root()'s worktree branch, real `git worktree
+# add` fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+class TestWorktreeAwareness:
+    """PlanningSyncHandler resolves every derived value to the main checkout
+    from a linked worktree, never to the worktree's own directory."""
+
+    def _build_from(self, directory: Path, config: Config) -> PlanningSyncHandler:
+        orig_cwd = os.getcwd()
+        os.chdir(str(directory))
+        try:
+            return PlanningSyncHandler(config)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_construction_from_the_worktree_resolves_every_value_to_the_main_checkout(
+        self, worktree_sync_env
+    ) -> None:
+        repo, planning, worktree, gdrive_base, config = worktree_sync_env
+
+        handler = self._build_from(worktree, config)
+
+        assert handler.repo_root == repo
+        assert handler.repo_name == repo.name
+        assert handler.planning_path == planning
+        # Not _claude_memory_path(handler.repo_root) == _claude_memory_path(repo):
+        # that is f(a) == f(b) where a == b was just asserted above, true
+        # for any implementation including a broken one. Assert the handler's
+        # own derived value instead — what push() actually persists to Drive —
+        # which fails if repo_root had resolved to the worktree.
+        assert handler.gdrive_memory_path == gdrive_base / "backup" / "claude-memory" / (
+            _encode_repo_path(repo)
+        )
+
+    def test_status_from_the_worktree_targets_the_main_checkouts_remote_folder(
+        self, worktree_sync_env
+    ) -> None:
+        """The observed failure, inverted into an assertion: before this
+        change, a worktree session resolved `repo_name` from its own
+        directory, so `status()`
+        compared the shared tree against a Drive folder that never existed
+        and read its own 182 files back as 237 pull-deletes. After the
+        change `repo_name` is the main checkout's, so matching content at
+        the real backup folder reports zero deletes, not the whole tree."""
+        repo, planning, worktree, gdrive_base, config = worktree_sync_env
+        _write_file(planning / "a.md", "shared content")
+        _write_file(planning / "sub" / "b.md", "nested shared content")
+
+        remote_repo = gdrive_base / "backup" / "planning" / repo.name
+        _write_file(remote_repo / "a.md", "shared content")
+        _write_file(remote_repo / "sub" / "b.md", "nested shared content")
+
+        handler = self._build_from(worktree, config)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            handler.status()
+        output = buf.getvalue()
+
+        assert f"Remote: {remote_repo}" in output
+        assert output.splitlines()[0] == "STATUS: in-sync"
+        assert "0 file(s) would be pushed, 0 file(s) would be pulled" in output
+        # The delete sub-line only prints when a count is non-zero (sync.py
+        # _format_status_report); its absence is the zero-deletes assertion.
+        assert "would be deleted" not in output
+
+    def test_status_from_the_main_checkout_is_byte_identical_to_pre_change(
+        self, tmp_path: Path
+    ) -> None:
+        """A main checkout's report is unaffected by the worktree branch —
+        verified against the exact output captured from the unmodified
+        single-query get_repo_root() on this same fixture shape."""
+        repo = tmp_path / "repo"
+        _git_init_committed(repo)
+        planning = repo / "planning"
+        planning.mkdir()
+        _write_file(planning / "a.md", "hello\n")
+
+        gdrive_base = tmp_path / "gdrive"
+        gdrive_base.mkdir()
+        remote_repo = gdrive_base / "backup" / "planning" / repo.name
+        _write_file(remote_repo / "a.md", "hello\n")
+
+        config = _make_config(tmp_path, gdrive_base)
+        handler = self._build_from(repo, config)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            handler.status()
+
+        expected = (
+            "STATUS: in-sync\n"
+            "\n"
+            f"Local:  {planning}\n"
+            f"Remote: {remote_repo}\n"
+            "\n"
+            "Summary: 0 file(s) would be pushed, 0 file(s) would be pulled.\n"
+            "\n"
+            "Safe next step:\n"
+            "  No sync needed.\n"
+            "\n"
+            "Memory: not present locally or on Google Drive — nothing to sync\n"
+        )
+        assert buf.getvalue() == expected
+
+    def test_construction_from_a_separate_git_dir_worktree_raises_not_a_wrong_remote(
+        self, tmp_path: Path
+    ) -> None:
+        """A `--separate-git-dir` main checkout's worktree fails the
+        common-dir name check (it is not named '.git'), so no main
+        checkout is derivable. sync.py's require_main_checkout=True means
+        construction raises outright — never printing a Remote: line named
+        for the worktree, which a silent fallback would risk persisting to
+        Google Drive on push()."""
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        repo = tmp_path / "repo"
+        subprocess.run(
+            ["git", "init", "-q", f"--separate-git-dir={elsewhere / 'mygit'}", str(repo)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True
+        )
+        (repo / "README.md").write_text("x\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "init"], cwd=repo, check=True, capture_output=True
+        )
+        (repo / "planning").mkdir()
+
+        worktree = tmp_path / "wt"
+        _git_worktree_add(repo, worktree, "wt-branch")
+
+        config = _make_config(tmp_path, tmp_path / "gdrive")
+        orig_cwd = os.getcwd()
+        os.chdir(str(worktree))
+        try:
+            # Anchored to the quoted git-common-dir phrase, not a bare
+            # 'mygit' substring: the worktree's own --git-dir
+            # ('<mygit>/worktrees/wt') also contains that substring, so a
+            # message naming the git dir instead of the common dir would
+            # pass a bare match too.
+            expected = f"git-common-dir {str(elsewhere / 'mygit')!r}"
+            with pytest.raises(PlatformError, match=re.escape(expected)):
+                PlanningSyncHandler(config)
+        finally:
+            os.chdir(orig_cwd)

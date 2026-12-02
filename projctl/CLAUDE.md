@@ -1038,7 +1038,6 @@ Methods:
 - `__init__(config, dry_run)` - Initialize with config and dry-run mode
 - `push()` - Push local planning → Google Drive
 - `pull()` - Pull Google Drive → local planning
-- `_detect_repo_name()` - Auto-detect repository name from git
 - `_get_planning_path()` - Get planning folder path (./planning/)
 - `_verify_rsync_available()` - Verify rsync is installed
 - `_run_rsync(source, target, description)` - Execute rsync command

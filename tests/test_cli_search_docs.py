@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,7 @@ import pytest
 
 from projctl.cli import cmd_search, main
 from projctl.handlers.github_search import GithubSearchHandler
+from tests.conftest import _git_init_committed, _git_worktree_add
 
 
 def _write(path: Path, content: str = "content\n") -> None:
@@ -475,3 +477,195 @@ class TestDocsSearchE2E:
         # stopped reaching stderr would leave the footer intact.
         assert "does-not-exist" in captured.err
         assert captured.out.startswith("## Roadmap")
+
+
+# ---------------------------------------------------------------------------
+# E2E — get_repo_root()'s worktree branch, real `git worktree add` fixtures.
+# DocsSearchHandler never persists project_root, so its call omits
+# require_main_checkout and keeps the fallback.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+class TestDocsSearchWorktreeAwareness:
+    def test_search_from_the_worktree_matches_the_main_checkout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        """A linked worktree starts with no planning/ of its own; once
+        get_repo_root() resolves project_root to the main checkout, the
+        corpus is non-empty and its indexed-file count matches a plain
+        main-checkout run byte-for-byte, with no containment skip."""
+        repo = tmp_path / "repo"
+        _git_init_committed(repo)
+        _write(repo / "planning" / "a.md", "cross toolchain sysroot\n")
+
+        worktree = tmp_path / "wt"
+        _git_worktree_add(repo, worktree, "wt-branch")
+
+        monkeypatch.chdir(repo)
+        with caplog_scope() as caplog_main:
+            rc_main = main(["search", "docs", "cross toolchain sysroot"])
+        assert rc_main == 0
+        main_out = capsys.readouterr().out
+
+        monkeypatch.chdir(worktree)
+        with caplog_scope() as caplog_wt:
+            rc_wt = main(["search", "docs", "cross toolchain sysroot"])
+        assert rc_wt == 0
+        wt_out = capsys.readouterr().out
+
+        assert "planning/a.md" in wt_out
+        assert "repo: planning — 1 indexed file\n" in wt_out
+        assert "resolves to the project root or outside it" not in caplog_wt.text
+        # Paired with the worktree-run assertion above: both runs
+        # resolve the same project_root, so neither should take the
+        # containment-skip path. Asserting only one side left the main-
+        # checkout run's absence unverified.
+        assert "resolves to the project root or outside it" not in caplog_main.text
+
+        # Narrowing diagnostic if the stronger assertion below ever fails.
+        main_footer = main_out.rsplit("### Resolved corpus", 1)[-1]
+        wt_footer = wt_out.rsplit("### Resolved corpus", 1)[-1]
+        assert main_footer == wt_footer
+        # The footer slice alone never compares the '## Prior decisions' rows
+        # — a changed `type` cell or path spelling there was invisible to
+        # it. Both runs resolve the same project_root, so full
+        # byte-for-byte equality is the correct, stronger assertion.
+        assert main_out == wt_out
+
+    def test_a_bare_clones_worktree_has_no_derivable_main_checkout_and_falls_back_to_its_own_root(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A bare clone's worktree is the one layout where the common-dir
+        name check legitimately fails *and* the fallback is correct rather
+        than degraded: its common dir is not named '.git', but the worktree
+        is the only real work tree this repository has, so its own
+        --show-toplevel *is* the project root. Every other fixture in this
+        class builds an ordinary '.git' worktree, so this is the only case
+        that reaches the fallback through docs_search at all — the
+        test_sync.py cases exercise the same check but only its raise."""
+        src = tmp_path / "src"
+        _git_init_committed(src)
+
+        bare = tmp_path / "bare.git"
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(src), str(bare)],
+            check=True,
+            capture_output=True,
+        )
+
+        worktree = tmp_path / "wt-bare"
+        subprocess.run(
+            ["git", "worktree", "add", "-q", str(worktree), "-b", "wt-branch"],
+            cwd=bare,
+            check=True,
+            capture_output=True,
+        )
+        _write(worktree / "planning" / "a.md", "cross toolchain sysroot\n")
+
+        monkeypatch.chdir(worktree)
+        with caplog.at_level(logging.DEBUG, logger="projctl.utils.git_helpers"):
+            rc = main(["search", "docs", "cross toolchain sysroot"])
+        assert rc == 0
+        out = capsys.readouterr().out
+
+        assert "planning/a.md" in out
+        # The 'repo' cell and the resolved-corpus line are both derived from
+        # project_root.name — asserting the worktree's own directory name
+        # here is the assertion that project_root fell back to the
+        # worktree's own toplevel rather than to some unrelated ancestor.
+        assert "wt-bare: planning — 1 indexed file\n" in out
+        assert "falling back to --show-toplevel" in caplog.text
+        assert str(worktree) in caplog.text
+
+    def test_a_planning_symlink_in_the_worktree_does_not_double_the_corpus(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        """A `planning` symlink placed in the worktree by some other tool is
+        never consulted: project_root
+        is already the main checkout, so `project_root / "planning"` is the
+        real directory, not the worktree's symlink — the corpus resolves
+        once, not twice."""
+        repo = tmp_path / "repo"
+        _git_init_committed(repo)
+        _write(repo / "planning" / "a.md", "cross toolchain sysroot\n")
+
+        worktree = tmp_path / "wt"
+        _git_worktree_add(repo, worktree, "wt-branch")
+        (worktree / "planning").symlink_to(
+            Path("..") / "repo" / "planning", target_is_directory=True
+        )
+
+        monkeypatch.chdir(worktree)
+        rc = main(["search", "docs", "cross toolchain sysroot"])
+        assert rc == 0
+        out = capsys.readouterr().out
+
+        assert "planning/a.md" in out
+        # Singular with the line terminator: "1 indexed file" is a substring
+        # of the plural "1 indexed files", which would never legitimately
+        # print but would pass a bare substring check.
+        assert "repo: planning — 1 indexed file\n" in out
+
+    def test_related_relative_path_resolves_against_the_main_checkout_from_the_worktree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        """search.related entries are declared relative to the project root,
+        not to the caller's cwd. The main
+        checkout and the worktree sit at different depths under tmp_path, so
+        resolving '../related' against the worktree instead would miss."""
+        repo = tmp_path / "main-tree" / "repo"
+        related = tmp_path / "main-tree" / "related"
+        _git_init_committed(repo)
+        _write(repo / "planning" / "a.md", "cross toolchain sysroot in caller\n")
+        (repo / "projctl.yaml").write_text("search:\n  related:\n    - ../related\n")
+        _write(related / "planning" / "b.md", "cross toolchain sysroot in related\n")
+
+        worktree = tmp_path / "other-tree" / "wt"
+        worktree.parent.mkdir(parents=True)
+        _git_worktree_add(repo, worktree, "wt-branch")
+
+        monkeypatch.chdir(worktree)
+        rc = main(["search", "docs", "cross toolchain sysroot", "--related"])
+        assert rc == 0
+        out = capsys.readouterr().out
+
+        assert "planning/a.md" in out
+        assert "planning/b.md" in out
+        assert "declared path is absent on this machine" not in out
+
+
+@contextmanager
+def caplog_scope():
+    """Yield a throwaway object exposing `.text`, built from the root
+    logger's WARNING+ records for the duration of the block.
+
+    A local helper rather than pytest's `caplog` fixture: this module's E2E
+    tests already swap `logging.getLogger()`'s handlers in and out (see
+    `test_a_skipped_related_path_warns_on_stderr_while_stdout_stays_the_digest`
+    above), and threading the `caplog` fixture through two sequential `main()`
+    calls in one test would couple this test's assertions to that unrelated
+    handler-management concern.
+    """
+    records: list[logging.LogRecord] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    class _Captured:
+        @property
+        def text(self) -> str:
+            return "\n".join(r.getMessage() for r in records)
+
+    handler = _Handler(level=logging.WARNING)
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        yield _Captured()
+    finally:
+        root.removeHandler(handler)
