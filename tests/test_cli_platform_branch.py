@@ -67,6 +67,11 @@ def _args(**kwargs) -> SimpleNamespace:
         "label": [],
         "milestone": None,
         "target_branch": None,
+        # cmd_load reads both; argparse always populates them. Without them the
+        # cmd_load test below passes only because of the production getattr()
+        # defaults, which exist for hand-built namespaces and nothing else.
+        "json": False,
+        "format": None,
     }
     defaults.update(kwargs)
     return SimpleNamespace(**defaults)

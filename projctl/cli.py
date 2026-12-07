@@ -10,7 +10,7 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Tuple
 
 try:
     import yaml
@@ -20,6 +20,7 @@ except ImportError:
 
 from .config import Config, ConfigurationError, config_search_paths
 from .exceptions import PlatformError
+from .formatters import format_fix_mr_batch
 from .handlers.activity import ActivityHandler
 from .handlers.artifacts_handler import ArtifactsHandler
 from .handlers.comment import cmd_comment
@@ -47,6 +48,13 @@ from .handlers.updater import TicketUpdater
 from .handlers.wiki import WikiHandler
 
 logger = logging.getLogger(__name__)
+
+# Machine-readable shapes of the `load mr --comments` thread fold. Both
+# serialize the one payload loader.py builds; "fix-mr-batch" adds that
+# command's null decision keys so it can write its verdicts straight back.
+_FORMAT_JSON = "json"
+_FORMAT_FIX_MR_BATCH = "fix-mr-batch"
+LOAD_OUTPUT_FORMATS: Tuple[str, ...] = (_FORMAT_JSON, _FORMAT_FIX_MR_BATCH)
 
 
 def cmd_create(args) -> int:
@@ -104,7 +112,7 @@ def _dispatch_load(
     resource_type: str,
     reference: str,
     comments: bool = False,
-    json_output: bool = False,
+    output_format: str | None = None,
 ) -> None:
     """Dispatch a load + print call based on resource type.
 
@@ -113,15 +121,16 @@ def _dispatch_load(
         resource_type: One of "mr", "epic", "milestone", "issue".
         reference: The resource reference string.
         comments: When True and resource_type is "mr", also fetch and print review comments.
-        json_output: When True (mr + comments only — validated by the caller),
-            emit the folded thread JSON instead of printing markdown.
+        output_format: One of LOAD_OUTPUT_FORMATS (mr + comments only — validated
+            by the caller), or None to print markdown. Both machine-readable
+            formats serialize the one folded payload; only the encoding differs.
 
     Raises:
         PlatformError: If loading fails, including a malformed mr --json note
             payload (any other failure propagates from the loader itself).
     """
     if resource_type == "mr":
-        if json_output:
+        if output_format:
             try:
                 payload = loader.load_mr_comments_json(reference)
             except KeyError as err:
@@ -130,7 +139,13 @@ def _dispatch_load(
                 raise PlatformError(
                     f"malformed note payload in MR comments — missing key {err}"
                 ) from err
-            print(json.dumps(payload, indent=2))
+            if output_format == _FORMAT_FIX_MR_BATCH:
+                # The iid, not the reference as typed: the batch's consumer
+                # compares this field to decide whether a run's approval marks
+                # were given against the MR it is now acting on.
+                print(format_fix_mr_batch(payload, loader.normalize_mr_ref(reference)), end="")
+            else:
+                print(json.dumps(payload, indent=2))
             return
         if comments:
             data = loader.load_mr_comments(reference)
@@ -145,18 +160,49 @@ def _dispatch_load(
         loader.print_ticket_info(loader.load_ticket_with_epic(reference))
 
 
-def _validate_load_json_args(config: Config, args) -> str | None:
-    """Return an error message if --json cannot be honoured, or None when valid.
+def _resolve_load_output_format(args) -> Tuple[str | None, str | None, str | None]:
+    """Return (output_format, flag_as_typed, error) for load's two format flags.
 
-    --json is scoped to 'load mr --comments' on GitLab: the folded thread
-    payload loader.py builds has no GitHub or non-comment-MR counterpart.
+    --json predates --format and stays as its alias, so a script written against
+    either keeps working. Naming both is refused rather than ranked: a caller who
+    passes `--json --format fix-mr-batch` has stated two different intents, and
+    silently honouring one of them would emit a document they did not ask for.
+
+    The flag spelling travels with the resolved value because it cannot be
+    recovered from it — `--json` and `--format json` resolve alike — and a
+    refusal naming a flag the caller never typed sends them to the wrong
+    documentation.
     """
-    if not getattr(args, "json", False):
+    explicit = getattr(args, "format", None)
+    legacy = bool(getattr(args, "json", False))
+    if explicit and legacy:
+        return None, None, "pass either --json or --format, not both"
+    if explicit:
+        return explicit, f"--format {explicit}", None
+    if legacy:
+        return _FORMAT_JSON, "--json", None
+    return None, None, None
+
+
+def _validate_load_format_args(config: Config, args, flag: str | None) -> str | None:
+    """Return an error message if the requested format cannot be honoured.
+
+    Args:
+        config: Resolved configuration, read for the active platform.
+        args: Parsed arguments, read for the resource type and --comments.
+        flag: The format flag as the caller spelled it, or None when no
+            machine-readable format was requested.
+
+    Both machine-readable formats are scoped to 'load mr --comments' on GitLab:
+    the folded thread payload loader.py builds, which both serialize, has no
+    GitHub or non-comment-MR counterpart.
+    """
+    if not flag:
         return None
     if config.platform != "gitlab":
-        return "--json is only supported on GitLab"
+        return f"{flag} is only supported on GitLab"
     if args.resource_type != "mr" or not getattr(args, "comments", False):
-        return "--json is only supported for 'load mr --comments'"
+        return f"{flag} is only supported for 'load mr --comments'"
     return None
 
 
@@ -173,7 +219,9 @@ def cmd_load(args) -> int:
         config_path = Path(args.config) if args.config else None
         config = Config(config_path)
 
-        error = _validate_load_json_args(config, args)
+        output_format, format_flag, error = _resolve_load_output_format(args)
+        if not error:
+            error = _validate_load_format_args(config, args, format_flag)
         if error:
             print(f"Error: {error}", file=sys.stderr)
             return 1
@@ -188,11 +236,31 @@ def cmd_load(args) -> int:
                 args.resource_type,
                 args.reference,
                 comments=getattr(args, "comments", False),
-                json_output=getattr(args, "json", False),
+                output_format=output_format,
             )
         return 0
     except FileNotFoundError as err:
         logger.error(str(err))
+        return 1
+    except UnicodeEncodeError as err:
+        # --format is what made this reachable: it emits non-ASCII
+        # (allow_unicode) where the ASCII-only --json path never could.
+        #
+        # This arm buys the message, not the exit. UnicodeEncodeError is a
+        # ValueError subclass, so the arm below already caught it and already
+        # exited 1 — with the bare codec text ("'ascii' codec can't encode
+        # character '—' in position 29"), which names a character and a
+        # byte offset in a document the operator never sees, because /fix-mr
+        # redirects this to a file. Naming the locale and the remedy is the
+        # whole point. It must stay above that arm to be reached at all, and it
+        # covers every load path, including print_mr_comments() on the markdown
+        # path, where the cause and the remedy are the same.
+        logger.error(
+            "Error: cannot encode output for stdout (%s) — rerun under a UTF-8 "
+            "locale, e.g. LC_ALL=C.UTF-8: %s",
+            sys.stdout.encoding,
+            err,
+        )
         return 1
     except (PlatformError, ValueError, json.JSONDecodeError) as err:
         logger.error("Error: %s", err)
@@ -993,9 +1061,10 @@ Examples:
   load issue 113
   load issue #113
   load epic &21
-  load milestone %%123
+  load milestone %123
   load mr !134
   load mr 134 --comments --json
+  load mr 134 --comments --format fix-mr-batch
   load issue https://gitlab.com/group/project/-/issues/113
         """,
     )
@@ -1023,7 +1092,15 @@ Examples:
         action="store_true",
         default=False,
         help="Emit folded discussion threads as JSON instead of markdown "
-        "(GitLab 'load mr --comments' only)",
+        "(GitLab 'load mr --comments' only); alias for --format json",
+    )
+    p.add_argument(
+        "--format",
+        choices=LOAD_OUTPUT_FORMATS,
+        default=None,
+        help="Machine-readable output shape for the folded discussion threads "
+        "(GitLab 'load mr --comments' only): 'json' for the raw payload, "
+        "'fix-mr-batch' for a /fix-mr adjudication batch document",
     )
 
 

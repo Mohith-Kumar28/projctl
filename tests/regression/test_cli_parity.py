@@ -3,11 +3,14 @@
 Ensures CLI commands produce identical output to old version.
 """
 
+import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import List
 from unittest.mock import Mock, patch
 
+import pytest
 
 from projctl.cli import main
 
@@ -372,3 +375,77 @@ class TestErrorHandling:
         # catches and converts to a non-zero return code.
         result = main()
         assert result != 0
+
+
+def _help_text(*argv: str) -> str:
+    """Rendered --help for a parser, through argparse's real formatting path.
+
+    `main()` exits via SystemExit on --help, which is the only route that runs
+    `_format_text` on an epilog and `_expand_help` on an argument's help string.
+    The two escape `%` differently, which is the whole point of these tests, so
+    neither can be checked against the source literal.
+    """
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        with pytest.raises(SystemExit) as exc:
+            main([*argv, "--help"])
+    assert exc.value.code == 0
+    return buf.getvalue()
+
+
+def _subcommands() -> List[str]:
+    """Every subcommand name, scraped from the top-level choices block."""
+    match = re.search(r"\{([a-z0-9,\-]+)\}", _help_text())
+    assert match, "could not find the subcommand choices block in --help"
+    names = match.group(1).split(",")
+    assert "load" in names and len(names) > 10, names
+    return names
+
+
+class TestHelpPercentEscaping:
+    """A `%` in help text is escaped differently depending on where it sits.
+
+    An argument's `help=` string always goes through `% params`, so a literal
+    percent must be written `%%` there. An epilog goes through `_format_text`,
+    which applies `%`-formatting *only* when the text contains `%(prog)` — so in
+    an epilog without one, `%%` is emitted verbatim and reaches the operator as
+    two characters.
+
+    `load milestone %%123` shipped in the `load` epilog and rendered as
+    `load milestone %%123`, advertising a reference form that does not exist —
+    `%` is the milestone sigil, as the same parser's `reference` help says
+    correctly one screen above.
+    """
+
+    def test_the_load_epilog_shows_the_milestone_sigil_once(self) -> None:
+        assert "load milestone %123" in _help_text("load")
+
+    def test_the_reference_help_string_shows_the_sigil_once(self) -> None:
+        """The same character, in the escaping context with the opposite rule:
+        here `%%` in the source is correct, and a one-character "fix" to `%`
+        would raise ValueError out of argparse rather than render wrong."""
+        assert "%number (milestone)" in _help_text("load")
+
+    @pytest.mark.parametrize("subcommand", _subcommands())
+    def test_no_help_text_leaks_a_double_percent(self, subcommand: str) -> None:
+        """Swept rather than asserted on the one known site: the bug class is an
+        escape that renders wrong, and it can recur in any parser's epilog."""
+        text = _help_text(subcommand)
+
+        assert "%%" not in text, f"{subcommand} --help leaks a literal %%"
+
+    def test_the_top_level_help_resolves_its_prog_token(self) -> None:
+        """The top-level epilog does carry `%(prog)`, so it takes the formatting
+        branch the subparsers' epilogs skip — which is why `%%` is right there
+        and wrong in them. If this stops resolving, the sweep above has been
+        reasoning about the wrong branch."""
+        text = _help_text()
+
+        # Substitution ran: the token is gone, replaced by whatever argv[0] is
+        # (`pytest` under the suite, `projctl` when installed), so the assertion
+        # is on the token's absence beside the surviving example text.
+        assert "%(prog)s" not in text
+        assert "load 113" in text

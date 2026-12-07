@@ -1055,8 +1055,22 @@ class TicketLoader:
             data.get("epic_map", {}),
         )
 
-    def _normalize_mr_ref(self, mr_ref: str) -> str:
-        """Strip ! prefix and URL-decode an MR reference to a bare integer string."""
+    def normalize_mr_ref(self, mr_ref: str) -> str:
+        """Reduce any accepted MR reference form to a bare iid string.
+
+        Public because a caller that needs the MR's *identity* rather than its
+        text cannot get it from the reference it was handed: `235`, `!235` and a
+        merge-request URL all name one MR.
+
+        Args:
+            mr_ref: MR reference — a number, `!number`, or a merge-request URL.
+
+        Returns:
+            The iid as a bare digit string.
+
+        Raises:
+            ValueError: If the reference is not a recognized form.
+        """
         if mr_ref.startswith("!"):
             mr_ref = mr_ref[1:]
         if "://" in mr_ref:
@@ -1082,7 +1096,7 @@ class TicketLoader:
         Raises:
             PlatformError: If loading fails.
         """
-        mr_ref = self._normalize_mr_ref(mr_ref)
+        mr_ref = self.normalize_mr_ref(mr_ref)
         logger.debug("Loading MR !%s (project=%s)", mr_ref, project)
         cmd = ["mr", "view", mr_ref, "--output", "json"]
         output = self._run_glab_command(cmd)
@@ -1141,7 +1155,7 @@ class TicketLoader:
             PlatformError: If loading fails.
             KeyError: If a note payload omits its own ``id``.
         """
-        mr_ref = self._normalize_mr_ref(mr_ref)
+        mr_ref = self.normalize_mr_ref(mr_ref)
         logger.debug("Loading MR !%s comments", mr_ref)
 
         mr_data, raw_discussions = self._fetch_mr_view_and_discussions(mr_ref)
@@ -1199,8 +1213,10 @@ class TicketLoader:
             PlatformError: If loading fails, or currentUser resolves to null.
             KeyError: If a note payload omits its own ``id``.
         """
-        mr_ref = self._normalize_mr_ref(mr_ref)
-        logger.debug("Loading MR !%s comments (--json)", mr_ref)
+        mr_ref = self.normalize_mr_ref(mr_ref)
+        # Names the fold, not the flag: every --format value is served from this
+        # one payload, so naming --json here would misreport a fix-mr-batch run.
+        logger.debug("Loading MR !%s comments (folded thread payload)", mr_ref)
 
         mr_data, raw_discussions = self._fetch_mr_view_and_discussions(mr_ref)
         viewer = self._resolve_viewer()

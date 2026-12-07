@@ -31,6 +31,9 @@ def _args(**kwargs: Any) -> SimpleNamespace:
         "reference": "235",
         "comments": False,
         "json": False,
+        # argparse always populates this; without it these tests pass only
+        # because the production getattr() default masks the divergence.
+        "format": None,
     }
     defaults.update(kwargs)
     return SimpleNamespace(**defaults)

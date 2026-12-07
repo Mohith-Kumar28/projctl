@@ -1400,7 +1400,7 @@ class TestLoadMrCommentsJsonExposure:
 
     def test_bang_prefixed_reference_reaches_glab_normalized(self, new_config_path: Path) -> None:
         """Every other --json test in this module passes an already-bare
-        "235", so none of them exercise _normalize_mr_ref() — a "!235"
+        "235", so none of them exercise normalize_mr_ref() — a "!235"
         reference must still reach glab as the bare "235"."""
         loader = TicketLoader(Config(new_config_path))
         with patch("subprocess.run") as mock_run:
