@@ -37,6 +37,10 @@ through the quadratic diversity-reordering pass, not how many rows are emitted. 
 
 Utilities cover GitLab wiki management, CI pipeline failure log retrieval, `ci lint` — validating a `.gitlab-ci.yml` against the GitLab server-side linter before pushing it, which catches schema errors a local YAML parse cannot — `ci run` to trigger a pipeline for a branch and optionally wait on it, label inspection, configuration introspection, and `timelog`, a report of your own logged time by day and issue, plus `timelog add` to log new time against an issue or MR.
 
+### Leak guard
+
+`projctl guard` checks commits, pushes and posted text for work-context paths, terms from `~/.config/projctl/denylist` and secrets. It is on by default: every posting command (`create`, `create-mr`, `update`, `comment`, `note`, `wiki`) refuses text with a finding, in any repository whose project config does not set `is_public: false`. `projctl guard install` adds the matching git hooks. Secret detection uses the [detect-secrets](https://github.com/Yelp/detect-secrets) library, installed as a dependency. Details are in [`projctl/CLAUDE.md`](projctl/CLAUDE.md), "Leak Guard".
+
 ## Relationship to genai-automations
 
 `projctl` is designed to be used alongside [genai-automations](https://github.com/astavonin/genai-automations), not as a standalone tool. The two connect at three points: `projctl sync` keeps the `planning/` folder alive across sessions and machines so the workflow's persistent memory survives; `projctl comment` posts findings from `code-review.md` and `design-review.md` artifacts back to the MR being reviewed; and `projctl create` turns design artifacts into tickets and epics with the dependency structure the workflow expects.

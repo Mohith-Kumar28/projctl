@@ -143,15 +143,14 @@ class WikiHandler:
         Raises:
             PlatformError: If the API call fails.
         """
-        title = self._get_page_title(slug)
-
         if dry_run:
             print(f"[dry-run] Would PUT wiki page '{slug}' with:")
-            print(f"  title:   {title}")
+            print("  title:   unchanged")
             print("  format:  markdown")
             print(f"  content: {content[:120]}{'...' if len(content) > 120 else ''}")
             return
 
+        title = self._get_page_title(slug)
         encoded_slug = urllib.parse.quote(slug, safe="")
         endpoint = f"projects/{self._encoded_project}/wikis/{encoded_slug}"
         args = [

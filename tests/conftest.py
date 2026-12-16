@@ -1,6 +1,6 @@
 """Shared pytest fixtures for projctl tests."""
 
-import shutil
+import os
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -9,7 +9,8 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import yaml
 
-from projctl.config import Config
+from projctl.config import Config, GuardState
+from tests.guard_harness import Sandbox
 
 
 def _git_init_committed(repo: Path) -> None:
@@ -41,16 +42,33 @@ def _git_worktree_add(repo: Path, worktree: Path, branch: str) -> None:
     )
 
 
-@pytest.fixture(autouse=True, scope="session")
-def _cleanup_pytest_claude_stubs():
-    """Remove any pytest-created stub directories from ~/.claude/projects/ after the session."""
-    yield
-    projects_dir = Path.home() / ".claude" / "projects"
-    if not projects_dir.exists():
-        return
-    for entry in projects_dir.iterdir():
-        if entry.is_dir() and "-tmp-pytest-" in entry.name:
-            shutil.rmtree(entry, ignore_errors=True)
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path_factory, monkeypatch):
+    """Keep every test away from the real HOME, git config and denylist."""
+    home = tmp_path_factory.mktemp("home")
+    for name in [key for key in os.environ if key.startswith(("GIT_", "XDG_"))]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+
+
+@pytest.fixture(autouse=True)
+def _guard_state_without_git(monkeypatch):
+    """In-process posting tests mock `subprocess.run`, which the resolver's git call would hit.
+
+    The rules still run; the real resolution is covered through subprocesses in test_guard_*.
+    """
+    monkeypatch.setattr(
+        "projctl.utils.outbound_guard.resolve_guard_state",
+        lambda: GuardState(True, None, "test"),
+    )
+
+
+@pytest.fixture
+def sandbox(tmp_path: Path) -> Sandbox:
+    return Sandbox(tmp_path)
 
 
 @pytest.fixture

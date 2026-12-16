@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..utils.glab_runner import discussion_resolve_endpoint
+from ..utils.outbound_guard import check_outbound
 
 try:
     import yaml
@@ -593,6 +594,7 @@ def cmd_comment(args) -> int:
         Approval failure (e.g. glab connectivity) counts as failure even if comments posted.
     """
     try:
+        check_outbound({str(args.review_file): Path(args.review_file)})
         review_data, yaml_mr_number, approval = _load_review_data(args.review_file)
 
         mr_number = args.mr_number or yaml_mr_number

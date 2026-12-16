@@ -12,8 +12,9 @@ try:
 except ImportError as exc:
     raise ImportError("PyYAML is required. Install with: pip install PyYAML") from exc
 
+from .exceptions import PlatformError
 from .utils.config_migration import transform_issue_template
-from .utils.git_helpers import get_current_repo_path
+from .utils.git_helpers import get_current_repo_path, get_repo_root
 
 _LEGACY_CONFIG_NAMES: frozenset[str] = frozenset({"glab_config.yaml"})
 
@@ -44,6 +45,37 @@ def config_search_paths() -> list[tuple[Path, str]]:
             "~/.config/glab_config.yaml (user config, legacy)",
         ),
     ]
+
+
+def probe_project_config(root: Path) -> Optional[Path]:
+    """Return the first project-local config that is a file (not merely an existing name)."""
+    for name in PROJECT_LOCAL_CONFIG_NAMES:
+        candidate = root / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _holds_only_guard_keys(path: Path) -> bool:
+    """Whether a project file only opts out of the guard, so it must not shadow other configs."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False  # the normal load reports it
+    return isinstance(data, dict) and set(data) == {"is_public"}
+
+
+def find_config_file() -> Optional[Path]:
+    """The config the search order selects, passing over a project file that only opts out."""
+    for position, (candidate, _) in enumerate(config_search_paths()):
+        if not candidate.exists():
+            continue
+        is_project_local = position < len(PROJECT_LOCAL_CONFIG_NAMES)
+        if is_project_local and _holds_only_guard_keys(candidate):
+            continue
+        return candidate
+    return None
 
 
 @dataclass(frozen=True)
@@ -148,22 +180,21 @@ class Config:
             return self._load_config_file(config_path)
 
         # Search order for backward compatibility
-        candidates = config_search_paths()
-
-        for candidate, _ in candidates:
-            if candidate.exists():
-                if candidate.name in _LEGACY_CONFIG_NAMES:
-                    warnings.warn(
-                        f"Using legacy config name '{candidate.name}'. "
-                        f"Consider renaming to projctl.yaml",
-                        DeprecationWarning,
-                        stacklevel=2,
-                    )
-                return self._load_config_file(candidate)
+        found = find_config_file()
+        if found is not None:
+            if found.name in _LEGACY_CONFIG_NAMES:
+                warnings.warn(
+                    f"Using legacy config name '{found.name}'. "
+                    f"Consider renaming to projctl.yaml",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+            return self._load_config_file(found)
 
         # No config found
         raise FileNotFoundError(
-            "No config file found. Searched:\n" + "\n".join(f"  - {p}" for p, _ in candidates)
+            "No config file found. Searched:\n"
+            + "\n".join(f"  - {p}" for p, _ in config_search_paths())
         )
 
     def _load_config_file(self, config_path: Path) -> Dict[str, Any]:
@@ -539,6 +570,19 @@ class Config:
             )
         return detected
 
+    def get_is_public(self) -> bool:
+        """Return `is_public` (default True), read raw since the legacy transform drops it."""
+        raw = self.raw_config_data
+        if not isinstance(raw, dict):
+            raise ConfigurationError(f"{self.loaded_config_path}: config must be a mapping")
+        value = raw.get("is_public", True)
+        if not isinstance(value, bool):
+            raise ConfigurationError(
+                f"is_public must be true or false, got {type(value).__name__!r} "
+                f"in {self.loaded_config_path}"
+            )
+        return value
+
     def get_search_config(self) -> SearchConfig:
         """Return the `search:` section: docs corpus path and related-project declarations.
 
@@ -627,3 +671,30 @@ class Config:
         else:
             self.planning_sync = {}
             logger.debug("No planning_sync section in config")
+
+
+@dataclass(frozen=True)
+class GuardState:
+    """Whether the leak guard runs; `config_path` is where `is_public` is or would be read."""
+
+    enabled: bool
+    config_path: Optional[Path]
+    reason: str
+
+
+def resolve_guard_state(cwd: Optional[Path] = None) -> GuardState:
+    """Resolve `is_public` from the main checkout root's project config, and nowhere else."""
+    try:
+        root = get_repo_root(cwd, context="projctl guard", require_main_checkout=True)
+    except PlatformError as err:
+        return GuardState(True, None, f"no project config read: {err}")
+    path = probe_project_config(root)
+    if path is None:
+        return GuardState(True, root / PROJECT_LOCAL_CONFIG_NAMES[1], "no project config")
+    try:
+        is_public = Config(path).get_is_public()
+    except ConfigurationError:
+        raise
+    except Exception as err:  # any load fault: a guard that cannot read must not pick a side
+        raise ConfigurationError(f"cannot read {path}: {err}") from err
+    return GuardState(is_public, path, f"is_public: {str(is_public).lower()}")

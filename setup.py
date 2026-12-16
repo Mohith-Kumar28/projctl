@@ -19,6 +19,7 @@ setup(
     python_requires='>=3.9',
     install_requires=[
         'PyYAML>=5.4',
+        'detect-secrets>=1.5.0,<2',
     ],
     entry_points={
         'console_scripts': [

@@ -66,6 +66,8 @@ Search order (first found wins):
 4. `~/.config/projctl/config.yaml` (user-wide)
 5. `~/.config/glab_config.yaml` (legacy)
 
+A project-local file whose only top-level key is `is_public` does not replace the user-wide config: the search falls through it to the next candidate. An explicit `--config` path is loaded as given.
+
 ### Config Structure
 
 ```yaml
@@ -546,6 +548,10 @@ projctl sync pull
 projctl sync pull --dry-run
 ```
 
+### Leak Guard
+
+`projctl guard install` writes pre-commit, commit-msg and pre-push hooks that refuse work-context paths, terms from `~/.config/projctl/denylist` and secrets; the posting commands (`create`, `create-mr`, `update`, `comment`, `note`, `wiki`) run the same check before their first API call. Every repository is guarded unless the project config at its main checkout root sets `is_public: false`. `projctl guard scan` sweeps the work tree. Exit codes: 0 clean or off, 1 finding, 2 could not scan. Full reference: `projctl/CLAUDE.md`, "Leak Guard".
+
 ## Planning Sync Deep Dive
 
 ### Purpose
@@ -802,6 +808,7 @@ make format    # apply black formatting
 
 - **Python** >= 3.9
 - **PyYAML** >= 5.4 - YAML parsing
+- **detect-secrets** >= 1.5.0, < 2 - secret detection for `projctl guard`
 - **glab** CLI - GitLab operations
 - **rsync** - Planning folder sync (system package)
 - **Google Drive** client - Planning folder sync

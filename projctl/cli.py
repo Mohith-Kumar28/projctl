@@ -18,7 +18,7 @@ except ImportError:
     print("Error: PyYAML is required. Install with: pip install PyYAML")
     sys.exit(1)
 
-from .config import Config, ConfigurationError, config_search_paths
+from .config import Config, ConfigurationError, config_search_paths, find_config_file
 from .exceptions import PlatformError
 from .formatters import format_fix_mr_batch
 from .handlers.activity import ActivityHandler
@@ -27,6 +27,8 @@ from .handlers.comment import cmd_comment
 from .handlers.ci_lint import CiLintHandler
 from .handlers.ci_run import cmd_ci_run
 from .handlers.docs_search import DocsSearchHandler
+from .handlers.guard import GuardHandler
+from .handlers.guard_install import HOOK_NAMES, GuardInstaller
 from .handlers.label_history import LabelHistoryHandler
 from .handlers.labels import LabelsHandler
 from .handlers.note import NoteHandler
@@ -46,6 +48,7 @@ from .handlers.sync import PlanningSyncHandler
 from .handlers.timelog import TimelogHandler
 from .handlers.updater import TicketUpdater
 from .handlers.wiki import WikiHandler
+from .utils.outbound_guard import check_outbound
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,7 @@ def cmd_create(args) -> int:
         # Load configuration
         config_path = Path(args.config) if args.config else None
         config = Config(config_path)
+        check_outbound({str(args.yaml_file): args.yaml_file})
 
         if config.platform == "github":
             github_creator = GithubIssueCreator(config=config, dry_run=args.dry_run)
@@ -774,6 +778,7 @@ def cmd_update(args) -> int:  # pylint: disable=too-many-statements
     try:
         config_path = Path(args.config) if args.config else None
         config = Config(config_path)
+        check_outbound({"--title": args.title, "--description": args.description})
 
         if config.platform == "github":
             return _cmd_update_github(args, config)
@@ -1369,6 +1374,7 @@ def cmd_wiki(args) -> int:
                 logger.error("Content file not found: %s", content_path)
                 return 1
             content = content_path.read_text(encoding="utf-8")
+            check_outbound({"title": args.title, str(content_path): content})
             handler.create_page(title=args.title, content=content, dry_run=args.dry_run)
         elif args.wiki_command == "update":
             content_path = Path(args.content)
@@ -1376,6 +1382,7 @@ def cmd_wiki(args) -> int:
                 logger.error("Content file not found: %s", content_path)
                 return 1
             content = content_path.read_text(encoding="utf-8")
+            check_outbound({str(content_path): content})
             handler.update_page(
                 slug=args.slug,
                 content=content,
@@ -1439,6 +1446,7 @@ def cmd_note(args) -> int:
             logger.error("Error: 'note' command is only supported for GitLab")
             return 1
 
+        check_outbound({"--body": args.body})
         handler = NoteHandler(config, dry_run=args.dry_run)
 
         if args.resource_type == "issue":
@@ -2265,6 +2273,43 @@ def cmd_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_guard_subparser(subparsers: argparse._SubParsersAction) -> None:
+    """Register the 'guard' subcommand."""
+    p = subparsers.add_parser(
+        "guard",
+        help="Keep proprietary identifiers and secrets out of public repositories",
+        description=(
+            "Exit codes: 0 clean or off, 1 a finding, 2 could not scan. A repository is guarded "
+            "unless its project config sets is_public: false."
+        ),
+    )
+    sub = p.add_subparsers(dest="guard_command", required=True)
+    sub.add_parser("scan", help="Sweep tracked and untracked files of the work tree")
+    hook = sub.add_parser("hook", help="Run one git hook's check")
+    hook.add_argument("hook_name", choices=HOOK_NAMES)
+    hook.add_argument("hook_args", nargs="*", help="Arguments git passes to the hook")
+    install = sub.add_parser("install", help="Install the hook shims into this repository")
+    install.add_argument("--dry-run", action="store_true", help="Print every write, do none")
+
+
+def cmd_guard(args) -> int:
+    """Handle the 'guard' subcommand; 0 clean or off, 1 finding, 2 could not scan."""
+    if args.guard_command == "install":
+        return GuardInstaller(dry_run=args.dry_run).install()
+
+    handler = GuardHandler()
+    if args.guard_command == "scan":
+        return handler.scan()
+    if args.hook_name == "pre-commit":
+        return handler.pre_commit()
+    if args.hook_name == "pre-push":
+        return handler.pre_push(sys.stdin.buffer.read().decode("utf-8", errors="replace"))
+    if not args.hook_args:
+        logger.error("commit-msg: the message file argument is missing")
+        return 2
+    return handler.commit_msg(Path(args.hook_args[0]))
+
+
 def _register_subparsers(subparsers: argparse._SubParsersAction) -> None:
     """Register every subcommand on the parser."""
     _add_create_subparser(subparsers)
@@ -2286,6 +2331,7 @@ def _register_subparsers(subparsers: argparse._SubParsersAction) -> None:
     _add_ci_subparser(subparsers)
     _add_labels_subparser(subparsers)
     _add_config_subparser(subparsers)
+    _add_guard_subparser(subparsers)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2300,13 +2346,13 @@ def main(argv: list[str] | None = None) -> int:
     claude_md_path = (Path(__file__).parent / "CLAUDE.md").resolve()
 
     _search_summary_lines = ["  1. --config <path>  (explicit override)"]
-    _active_config_path: Path | None = None
+    _found_config = find_config_file()
+    _active_config_path = _found_config.resolve() if _found_config else None
     for _i, (_path, _label) in enumerate(config_search_paths(), 2):
-        if _active_config_path is None and _path.exists():
+        if _path == _found_config:
             _status = "← active"
-            _active_config_path = _path.resolve()
         elif _path.exists():
-            _status = "(found, shadowed)"
+            _status = "(found, not used)"
         else:
             _status = "not found"
         _search_summary_lines.append(f"  {_i}. {_label}  {_status}")
@@ -2397,6 +2443,7 @@ Documentation:
         "ci": cmd_ci,
         "labels": cmd_labels,
         "config": cmd_config,
+        "guard": cmd_guard,
     }
 
     try:

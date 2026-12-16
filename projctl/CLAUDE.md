@@ -80,6 +80,8 @@ Search order (first found wins):
 4. `~/.config/projctl/config.yaml` (user-wide)
 5. `~/.config/glab_config.yaml` (legacy)
 
+A project-local file whose only top-level key is `is_public` does not replace the user-wide config: the search falls through it to the next candidate. An explicit `--config` path is loaded as given.
+
 ### Config Structure
 
 ```yaml
@@ -874,6 +876,47 @@ Shows `allowed` labels if configured and non-empty; otherwise falls back to `def
 
 **Handler:** `handlers/labels.py` — `LabelsHandler` class
 
+### Leak Guard
+
+`projctl guard` keeps proprietary identifiers and secrets out of commits, pushes and posted text. Every repository is guarded unless its project config says otherwise.
+
+```bash
+projctl guard install              # write pre-commit, commit-msg and pre-push shims into this repository
+projctl guard install --dry-run    # print every write, do none
+projctl guard scan                 # sweep tracked and untracked-not-ignored files
+projctl --verbose guard scan       # also print the resolved state, term count, plugins and counts
+projctl guard hook pre-commit      # check what is staged; the shims call `guard hook <name>`
+```
+
+**Opting a repository out:** set the top-level key `is_public: false` in `projctl.yaml` (or `glab_config.yaml`) at the main checkout's root. Only that file counts: linked worktrees read it, and `--config` and the user-wide config files are ignored for this key. The value must be a YAML boolean; anything else, or an unreadable file, is a could-not-scan cause. An absent key or file means guarded. The opt-out is per machine, since these files are untracked.
+
+**Denylist:** one user-wide file, `~/.config/projctl/denylist`, mode 600 or stricter, one term per line. Terms are fixed strings matched as whole words, case-insensitively and independently of the locale; `_` and punctuation end a word. A `#` followed by a space or the end of the line opens a comment. List internal hostnames and URLs here: the guard has no host-shape rule. `guard install` seeds an absent file from `<git-common-dir>/proprietary-terms`, or from a commented template.
+
+**Rules:**
+- a built-in work-context path pattern (a home directory's `work` subtree);
+- the denylist;
+- secrets, through detect-secrets with its default filters and no network verification. A false positive takes an inline `pragma: allowlist secret` comment.
+
+Path names, ref names and author lines get the first two rules only. A file with a NUL byte in its first 8,000 bytes is skipped as binary.
+
+**What is read:**
+
+| Mode | Texts |
+|------|-------|
+| `hook pre-commit` | staged blobs (never the working tree) and their paths |
+| `hook commit-msg` | the message above the scissors line, comment lines skipped |
+| `hook pre-push` | ref names, annotated tag text, and every commit on no remote with the blobs it adds or modifies |
+| `scan` | tracked and untracked-not-ignored files on disk |
+| posting commands | `create`, `create-mr`, `update`, `comment`, `note`, `wiki` check their text before the first API call, under `--dry-run` too; the `create` and `comment` YAML files are matched as written and as parsed |
+
+Text that `--fill` asks `glab` or `gh` to write, and anything posted outside projctl, is not checked.
+
+**Exit codes:** `0` clean or off, `1` a finding, `2` could not scan. A posting command exits `1` for both of the last two and posts nothing.
+
+**Install behaviour:** re-running is safe. A hook projctl did not write is copied to `<name>.local.bak` and no longer runs. A `core.hooksPath` outside the repository's git directory is refused. The shims run whatever `projctl` is on `PATH`; with an editable install that is the main checkout's working tree. `make install-hooks` installs them into this repository.
+
+**Modules:** `handlers/guard.py` (`GuardHandler`), `handlers/guard_install.py` (`GuardInstaller`), `utils/guard_rules.py`, `utils/secret_scan.py`, `utils/outbound_guard.py` (`check_outbound()`). A new posting command has to call `check_outbound()`.
+
 ### Planning Folder Synchronization
 
 **Sync commands:**
@@ -1177,6 +1220,7 @@ Individual linters (all in `.venv/bin/`):
 
 - **Python** >= 3.9
 - **PyYAML** >= 5.4 - YAML parsing
+- **detect-secrets** >= 1.5.0, < 2 - secret detection for `projctl guard`
 - **glab** CLI - GitLab operations
 - **gh** CLI - GitHub operations
 - **rsync** - Planning folder sync (system package)

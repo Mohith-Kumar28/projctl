@@ -25,6 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "PyYAML>=5.4",
+    "detect-secrets>=1.5.0,<2",
 ]
 
 [project.optional-dependencies]

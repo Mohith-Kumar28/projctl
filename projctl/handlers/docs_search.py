@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from ..config import PROJECT_LOCAL_CONFIG_NAMES, Config, ConfigurationError, SearchConfig
+from ..config import Config, ConfigurationError, SearchConfig, probe_project_config
 from ..utils.git_helpers import get_repo_root
 
 logger = logging.getLogger(__name__)
@@ -1017,21 +1017,6 @@ def _expand_docs_path(docs_path: str) -> Path:
         ) from exc
 
 
-def _probe_project_config(root: Path) -> Optional[Path]:
-    """Return the first of PROJECT_LOCAL_CONFIG_NAMES that is a file under `root`, or None.
-
-    `exists()` alone would hand a *directory* named projctl.yaml to Config,
-    which opens it and raises IsADirectoryError from a code path whose
-    contract is "no config here" — a probe answers whether there is a config
-    file to read, not whether the name is taken.
-    """
-    for name in PROJECT_LOCAL_CONFIG_NAMES:
-        candidate = root / name
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 class CorpusResolver:
     """Resolves the caller's own corpus roots and, under `related=True`, each
     declared project's roots — one hop, one direction (C-1); owns every path
@@ -1094,7 +1079,7 @@ class CorpusResolver:
             config = Config(self._config_path)
             return config.get_search_config(), config.get_raw_platform_or_undeclared()
 
-        probed = _probe_project_config(self._repo_root)
+        probed = probe_project_config(self._repo_root)
         if probed is None:
             return (
                 SearchConfig(docs_path="docs", docs_path_configured=False, related=[]),
@@ -1133,7 +1118,7 @@ class CorpusResolver:
             project_root = candidate_root.resolve()
             fault_base = project_root
 
-            probed = _probe_project_config(project_root)
+            probed = probe_project_config(project_root)
             if probed is None:
                 search_config = SearchConfig(
                     docs_path="docs", docs_path_configured=False, related=[]

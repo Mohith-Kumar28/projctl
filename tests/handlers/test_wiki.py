@@ -257,16 +257,12 @@ class TestUpdatePage:
 
     @patch("projctl.handlers.wiki.run_glab_command")
     def test_update_page_dry_run_does_not_call_api(self, mock_run: object) -> None:
-        """Dry-run mode fetches title but skips the PUT call."""
-        mock_run.return_value = json.dumps(SAMPLE_PAGE)
+        """Dry-run mode makes no API call at all."""
         handler = _make_handler()
 
         handler.update_page(slug="home", content="# New Content", dry_run=True)
 
-        # Only the GET for title should have been called, not PUT
-        assert mock_run.call_count == 1
-        call_args = mock_run.call_args[0][0]
-        assert "--method" not in call_args
+        mock_run.assert_not_called()
 
     @patch("projctl.handlers.wiki.run_glab_command")
     def test_update_page_dry_run_output(

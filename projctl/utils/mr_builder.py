@@ -3,6 +3,7 @@
 import logging
 from typing import TYPE_CHECKING, Any, List
 
+from .outbound_guard import check_outbound
 from .validation import validate_issue_description, validate_labels
 
 if TYPE_CHECKING:
@@ -68,6 +69,13 @@ def validate_mr_args(args: Any, config: "Config") -> None:
     # Label allowlist validation runs regardless of --fill: labels always come
     # from the --label CLI flag, never from the platform CLI's --fill inference.
     validate_labels(list(getattr(args, "label", None) or []), config.get_allowed_labels())
+
+    check_outbound(
+        {
+            "--title": getattr(args, "title", None),
+            "--description": getattr(args, "description", None),
+        }
+    )
 
     fill = getattr(args, "fill", False)
     if fill:
