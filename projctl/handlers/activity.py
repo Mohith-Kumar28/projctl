@@ -250,8 +250,10 @@ class ActivityHandler:
                 bucketing. Test seam only, mirroring
                 TimelogHandler.__init__(tz=...) — production callers
                 always pass None (system local time).
-            cwd: Overrides the directory git commands run in. Test seam
-                only; production callers always pass None (Path.cwd()).
+            cwd: Directory git commands run in and whose planning/ tree is
+                scanned; None means Path.cwd(). `projctl activity --all`
+                passes each sibling repository here. This module stays free
+                of GitLab and network calls whoever the caller is.
         """
         self._tz = tz
         self._cwd = cwd or Path.cwd()
@@ -310,6 +312,8 @@ class ActivityHandler:
             raise PlatformError(
                 "git executable not found on PATH — 'projctl activity' requires git."
             ) from exc
+        except UnicodeDecodeError as exc:
+            raise PlatformError(f"'git {' '.join(args)}' printed output that is not UTF-8") from exc
         if result.returncode != 0:
             detail = (
                 result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"

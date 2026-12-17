@@ -3567,3 +3567,65 @@ class TestWriteReadRoundTrip:
         the exact shape every other fixture's spentAt uses in this module."""
         as_utc = datetime.fromisoformat(spent_at).astimezone(timezone.utc)
         return as_utc.isoformat().replace("+00:00", "Z")
+
+
+class TestHostScopedReads:
+    """resolve_identity() and day_entries() address one host explicitly."""
+
+    @patch(_PATCH_PATH)
+    def test_identity_returns_user_and_casefolded_instance_authority(self, mock_run) -> None:
+        mock_run.return_value = json.dumps(
+            {
+                "data": {
+                    "currentUser": {
+                        "username": "alice",
+                        "webUrl": "https://GitLab.Example.com:8443/alice",
+                    }
+                }
+            }
+        )
+
+        identity = _make_handler().resolve_identity("gitlab.example.com")
+
+        assert (identity.username, identity.instance) == ("alice", "gitlab.example.com:8443")
+        cmd = mock_run.call_args[0][0]
+        assert _adjacent_pair_present(cmd, ["--hostname", "gitlab.example.com"])
+
+    @pytest.mark.parametrize("web_url", [None, "", "/alice", "ftp://gitlab.example.invalid/a", 5])
+    @patch(_PATCH_PATH)
+    def test_identity_rejects_a_web_url_that_is_not_an_absolute_http_url(
+        self, mock_run, web_url
+    ) -> None:
+        mock_run.return_value = json.dumps(
+            {"data": {"currentUser": {"username": "alice", "webUrl": web_url}}}
+        )
+
+        with pytest.raises(PlatformError, match="webUrl"):
+            _make_handler().resolve_identity("gitlab.example.com")
+
+    @patch(_PATCH_PATH)
+    def test_identity_rejects_a_null_current_user(self, mock_run) -> None:
+        mock_run.return_value = json.dumps({"data": {"currentUser": None}})
+
+        with pytest.raises(PlatformError, match="currentUser"):
+            _make_handler().resolve_identity("gitlab.example.com")
+
+    @patch(_PATCH_PATH)
+    def test_day_entries_queries_one_local_day_through_the_named_host(self, mock_run) -> None:
+        mock_run.return_value = _timelogs_response([_issue_node()])
+
+        nodes = _make_handler().day_entries("gitlab.example.com", "alice", date(2026, 8, 5))
+
+        cmd = mock_run.call_args[0][0]
+        assert len(nodes) == 1
+        assert _adjacent_pair_present(cmd, ["--hostname", "gitlab.example.com"])
+        assert "startTime=2026-08-05T00:00:00+06:00" in cmd
+        assert "endTime=2026-08-05T23:59:59.999999+06:00" in cmd
+
+    @patch(_PATCH_PATH)
+    def test_report_builds_its_commands_without_a_hostname(self, mock_run) -> None:
+        mock_run.side_effect = [_current_user_response(), _timelogs_response([])]
+
+        _make_handler().report("2026-08-05")
+
+        assert all("--hostname" not in call[0][0] for call in mock_run.call_args_list)

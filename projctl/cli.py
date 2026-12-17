@@ -22,6 +22,7 @@ from .config import Config, ConfigurationError, config_search_paths, find_config
 from .exceptions import PlatformError
 from .formatters import format_fix_mr_batch
 from .handlers.activity import ActivityHandler
+from .handlers.activity_all import DEFAULT_HOURS, ActivityAllHandler, validate_hours
 from .handlers.artifacts_handler import ArtifactsHandler
 from .handlers.comment import cmd_comment
 from .handlers.ci_lint import CiLintHandler
@@ -1931,8 +1932,10 @@ Examples:
   activity
   activity 2026-08-05
   activity --json
+  activity --all
+  activity --all --json --hours 6 2026-12-15
 
-Purely local — no GitLab API, no network, no config. Four evidence
+Plain form is purely local — no GitLab API, no network, no config. Four evidence
 sources, each reported when it fires (an issue can show up more than
 once): the reflog ('commit:'/'commit (amend):' entries carrying
 'Ref #<N>'); files modified on the date on a branch named
@@ -1943,6 +1946,13 @@ planning/<goal>/<N>-<slug>/ shape — attribution keys on the component
 directly inside the goal folder, so a step folder one level deeper is
 never read as an issue; and planning/**/reviews/MR<N>-review.yaml
 modified on the date.
+
+--all reports the parent directory's git repositories instead, merged into
+one row per GitLab project and issue/MR, together with the time already
+logged on the date and the shortfall against --hours. It reads glab's host
+list and each listed host's GraphQL API, so it needs glab and a network.
+Exit 0: complete; 1: report printed but a repository or host failed;
+2: no report.
 
 --verbose is a top-level flag, not an 'activity' option: use
 'projctl --verbose activity', not 'projctl activity --verbose'.
@@ -1961,6 +1971,40 @@ modified on the date.
         action="store_true",
         help="Emit machine-readable JSON instead of a human-readable table",
     )
+    p.add_argument(
+        "--all",
+        action="store_true",
+        help="Report every git repository in the parent directory, with logged time and shortfall",
+    )
+    p.add_argument(
+        "--hours",
+        type=_hours_arg,
+        default=None,
+        metavar="H",
+        help=f"Hours in the working day, 0 < H <= 24 (default: {DEFAULT_HOURS:g}); requires --all",
+    )
+
+
+def _hours_arg(value: str) -> float:
+    """Argparse type for --hours: a number in (0, 24]."""
+    try:
+        return validate_hours(float(value))
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(str(err)) from err
+
+
+def _cmd_activity_all(args) -> int:
+    """Run 'activity --all': 0 complete, 1 report printed with failures, 2 no report."""
+    try:
+        report = ActivityAllHandler().run(args.date, args.hours or DEFAULT_HOURS)
+    except (PlatformError, ValueError) as err:
+        logger.error("Error: %s", err)
+        return 2
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        report.print_table()
+    return 0 if report.complete else 1
 
 
 def cmd_activity(args) -> int:
@@ -1974,8 +2018,14 @@ def cmd_activity(args) -> int:
         args: Parsed command-line arguments.
 
     Returns:
-        Exit code (0 for success, 1 for error).
+        Exit code (0 for success, 1 for error; with --all, 2 when no report
+        could be built).
     """
+    if args.all:
+        return _cmd_activity_all(args)
+    if args.hours is not None:
+        logger.error("Error: --hours requires --all")
+        return 2
     try:
         handler = ActivityHandler()
         activity_report = handler.report(args.date)
@@ -2389,6 +2439,7 @@ Examples:
   %(prog)s timelog add 478 2h
   %(prog)s activity
   %(prog)s activity 2026-08-05 --json
+  %(prog)s activity --all --json
   %(prog)s pipeline-debug
   %(prog)s pipeline-debug --job-name ota-e2e
   %(prog)s artifacts --job-id 12345 --path .build-12345/server.stdout

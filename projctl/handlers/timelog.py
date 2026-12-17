@@ -14,6 +14,7 @@ from ..utils.git_helpers import (
     parse_mr_url,
 )
 from ..utils.gitlab_identity import CURRENT_USER_QUERY as _CURRENT_USER_QUERY
+from ..utils.gitlab_identity import HostIdentity, instance_of, is_well_formed_timelog_entry
 from ..utils.gitlab_identity import extract_current_username as _extract_current_username
 from ..utils.glab_runner import parse_graphql_data, run_glab_command
 
@@ -28,6 +29,9 @@ _PAGE_SIZE = 100
 # means the server is malfunctioning, not that the window is legitimately
 # large.
 _MAX_PAGES = 200
+
+_IDENTITY_QUERY = "query { currentUser { username webUrl } }"
+
 
 _TIMELOGS_QUERY = (
     "query("
@@ -316,8 +320,39 @@ class TimelogHandler:
         data = parse_graphql_data(run_glab_command(cmd))
         return _extract_current_username(data)
 
+    def resolve_identity(self, host: str) -> HostIdentity:
+        """Resolve the user and instance one glab host authenticates as.
+
+        Raises:
+            PlatformError: If glab fails, currentUser is null, or webUrl is not
+                an absolute http(s) URL with a host.
+        """
+        cmd = ["api", "graphql", "--hostname", host, "-f", f"query={_IDENTITY_QUERY}"]
+        data = parse_graphql_data(run_glab_command(cmd))
+        username = _extract_current_username(data)
+        return HostIdentity(username, instance_of(data["currentUser"].get("webUrl")))
+
+    def day_entries(self, host: str, username: str, day: date) -> List[Dict[str, Any]]:
+        """Return every timelog node `username` logged on local `day`, read through `host`.
+
+        Raises:
+            PlatformError: If a page request fails or pagination faults.
+        """
+        start_time = self._local_bound(day, end_of_day=False)
+        end_time = self._local_bound(day, end_of_day=True)
+        nodes, _ = self._fetch_timelogs(username, start_time, end_time, host)
+        if not all(is_well_formed_timelog_entry(node) for node in nodes):
+            raise PlatformError(
+                f"GitLab returned a timelog entry with an unexpected shape on {host}."
+            )
+        return nodes
+
     def _fetch_timelogs(
-        self, username: str, start_time: datetime, end_time: datetime
+        self,
+        username: str,
+        start_time: datetime,
+        end_time: datetime,
+        host: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[int]]:
         """Fetch every timelog node in [start_time, end_time], following cursors.
 
@@ -374,9 +409,10 @@ class TimelogHandler:
                     "sidesteps pagination)."
                 )
 
-            cmd = [
-                "api",
-                "graphql",
+            cmd = ["api", "graphql"]
+            if host:
+                cmd += ["--hostname", host]
+            cmd += [
                 "-f",
                 f"query={_TIMELOGS_QUERY}",
                 "-f",

@@ -1329,7 +1329,7 @@ class TestActivityReportPrintTable:
 
 
 def _args(**overrides) -> SimpleNamespace:
-    defaults = {"date": None, "json": False}
+    defaults = {"date": None, "json": False, "all": False, "hours": None}
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
 

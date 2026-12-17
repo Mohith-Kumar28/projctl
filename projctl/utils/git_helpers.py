@@ -198,6 +198,49 @@ def parse_mr_url(mr_ref: str) -> Tuple[Optional[str], Optional[str]]:
     return (None, None)
 
 
+def base_url_from_remote(remote: str) -> str:
+    """Derive ``scheme://host`` from a remote URL string, or '' when it has no recognised form.
+
+    Pure counterpart of get_gitlab_base_url(), so a caller holding the URL
+    already gets the same answer without a second git call. Does not strip
+    userinfo; callers handling untrusted origins must gate credentialed forms first.
+    """
+    try:
+        if remote.lower().startswith("http"):
+            # https://gitlab.example.com/group/project.git
+            parts = remote.split("/")
+            return f"{parts[0]}//{parts[2]}"
+        if "@" in remote:
+            # git@gitlab.example.com:group/project.git
+            host = remote.split("@")[1].split(":")[0]
+            return f"https://{host}"
+    except IndexError:
+        pass
+    return ""
+
+
+def repo_path_from_remote(remote_url: str) -> Optional[str]:
+    """Derive the ``group/project`` path from a remote URL string, or None.
+
+    Pure counterpart of get_current_repo_path(): the same two forms
+    (``user@host:path`` and ``scheme://host/path``) and the same ``.git`` strip.
+    """
+    # Examples:
+    #   https://gitlab.com/group/project.git
+    #   git@gitlab.com:group/project.git
+    try:
+        if "@" in remote_url:
+            path = remote_url.split(":", 1)[1]
+        else:
+            path = remote_url.split("/", 3)[-1]
+    except IndexError:
+        return None
+    path = path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    return path
+
+
 def get_gitlab_base_url() -> str:
     """Derive the GitLab base URL from the git remote origin.
 
@@ -213,18 +256,9 @@ def get_gitlab_base_url() -> str:
             check=True,
             cwd=Path.cwd(),
         )
-        remote = result.stdout.strip()
-        if remote.startswith("http"):
-            # https://gitlab.example.com/group/project.git
-            parts = remote.split("/")
-            return f"{parts[0]}//{parts[2]}"
-        if "@" in remote:
-            # git@gitlab.example.com:group/project.git
-            host = remote.split("@")[1].split(":")[0]
-            return f"https://{host}"
-    except (subprocess.CalledProcessError, IndexError):
-        pass
-    return ""
+    except subprocess.CalledProcessError:
+        return ""
+    return base_url_from_remote(result.stdout.strip())
 
 
 def get_repo_root(
@@ -359,27 +393,6 @@ def get_current_repo_path() -> Optional[str]:
             check=True,
             cwd=Path.cwd(),
         )
-
-        remote_url = result.stdout.strip()
-
-        # Parse GitLab/GitHub URL
-        # Examples:
-        #   https://gitlab.com/group/project.git
-        #   git@gitlab.com:group/project.git
-        #   https://github.com/owner/repo.git
-
-        if "@" in remote_url:
-            # SSH format: git@host:path.git
-            path = remote_url.split(":", 1)[1]
-        else:
-            # HTTPS format: https://host/path.git
-            path = remote_url.split("/", 3)[-1]
-
-        # Remove .git suffix
-        if path.endswith(".git"):
-            path = path[:-4]
-
-        return path
-
-    except (subprocess.CalledProcessError, IndexError):
+    except subprocess.CalledProcessError:
         return None
+    return repo_path_from_remote(result.stdout.strip())

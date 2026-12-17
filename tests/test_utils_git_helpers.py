@@ -9,6 +9,8 @@ import pytest
 
 from projctl.exceptions import PlatformError
 from projctl.utils.git_helpers import (
+    base_url_from_remote,
+    repo_path_from_remote,
     extract_host_from_url,
     get_current_repo_path,
     get_repo_root,
@@ -361,3 +363,32 @@ class TestGetRepoRoot:
         with patch("projctl.utils.git_helpers.subprocess.run", return_value=completed) as run:
             get_repo_root(tmp_path)
         assert run.call_args.kwargs["cwd"] == tmp_path
+
+
+class TestPureRemoteParsing:
+    """base_url_from_remote and repo_path_from_remote take the URL string, with no git call."""
+
+    @pytest.mark.parametrize(
+        "remote,expected",
+        [
+            ("https://gitlab.example.com/group/project.git", "https://gitlab.example.com"),
+            ("git@gitlab.example.com:group/project.git", "https://gitlab.example.com"),
+            ("/srv/git/project.git", ""),
+            ("https:", ""),
+            ("HTTPS://GitLab.Example.com/group/project.git", "HTTPS://GitLab.Example.com"),
+        ],
+    )
+    def test_base_url_from_each_recognised_form(self, remote: str, expected: str) -> None:
+        assert base_url_from_remote(remote) == expected
+
+    @pytest.mark.parametrize(
+        "remote,expected",
+        [
+            ("https://gitlab.example.com/group/sub/project.git", "group/sub/project"),
+            ("git@gitlab.example.com:group/project", "group/project"),
+            ("git@gitlab.example.com", None),
+            ("https://gitlab.example.com/group/project/", "group/project"),
+        ],
+    )
+    def test_repo_path_from_each_recognised_form(self, remote: str, expected: str) -> None:
+        assert repo_path_from_remote(remote) == expected

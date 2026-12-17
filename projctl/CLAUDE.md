@@ -27,6 +27,8 @@ projctl/
 ├── config.py                  # Multi-platform configuration
 ├── exceptions.py              # PlatformError and custom exceptions
 ├── handlers/                  # Modular operation handlers
+│   ├── activity.py            # Local evidence of work on a date (offline, one repository)
+│   ├── activity_all.py        # Same, merged across the parent directory's repositories, with logged time
 │   ├── artifacts_handler.py   # Download CI job artifacts (GitLab)
 │   ├── ci_lint.py             # Validate CI configuration (GitLab)
 │   ├── ci_run.py              # Create and await a pipeline (GitLab)
@@ -736,6 +738,31 @@ Report output is a per-day total, a per-issue (or per-MR) breakdown within each 
 - `timelog` (both forms) runs with **no config file present anywhere**. `cmd_timelog` is the only command that constructs `Config` and tolerates a missing one — every *other* command that needs `Config` hard-fails on that same `FileNotFoundError`; `cmd_wiki` and `cmd_comment` are not counterexamples either way, since neither constructs a `Config` at all. Report needs no `default_group` or project scope at all; add resolves project scope from the git remote instead of from config. An absent config only skips the fast platform-gate rejection; an explicitly-named `--config` path that does not exist is still a hard error.
 
 **Handler:** `handlers/timelog.py` — `TimelogHandler` class
+
+### Activity
+
+Report which issues and MRs show evidence of work on a date.
+
+```bash
+projctl activity [DATE] [--json]                 # this repository only; offline, no config
+projctl activity --all [DATE] [--json] [--hours H]   # every git repository in the parent directory
+```
+
+**Plain form** is purely local (reflog, branch, planning tree) and unchanged by `--all`. **`--all`** needs glab and a network: it merges the evidence of every sibling into one row per posting target, reads the time already logged, and reports the shortfall against `--hours` (default 8, range 0 < H <= 24; refused with exit 2 without `--all`). It proposes no split and posts nothing. `/log-time` consumes it with one `projctl activity "<date>" --all --json` call.
+
+**Discovery.** The root is the parent of the main checkout (from a linked worktree, the main checkout's parent). Every immediate child holding a `.git` entry is scanned in name order, a symlink to a sibling once. No config key, config file or flag names the root, and no `Config` is constructed.
+
+**Loggability.** A repository is loggable when its origin is `https://host/path` or `user@host:path` on a host whose identity glab confirms (`glab auth status --all --output json` hosts holding a token, plus glab's environment default host). Other origins stay in the report, with their evidence and a `reason`: `no-origin`, `origin-unreadable`, `local-path`, `unsupported-scheme`, `credentials-in-url`, `unparseable`, `no-glab-login`, `unconfirmed-host`. No remote URL is printed, logged or passed to glab.
+
+**Rows.** One per (GitLab instance, project path, kind, id), kind being `mr` for review evidence and `issue` otherwise; a non-loggable repository keys on its directory. Each row lists every contributing directory's `evidence[]` (`via`, `count`) and carries `ref` as `timelog add` takes it (`42`, `!42`). `repository`/`path` give the first contributing directory, where posting runs.
+
+**Logged time.** Read once per GitLab instance through its first host, never deduplicated. Entries attach to rows by instance, casefolded project path, kind and iid; the rest go to `logged.without_evidence`. `shortfall_seconds` is `round(hours*3600) - logged.total_seconds`, negative when over-logged, and `null` when glab's host list was unreadable or any instance read failed.
+
+**JSON contract.** Key sets are asserted against the module-level tuples in `handlers/activity_all.py`: `REPORT_FIELDS`, `REPOSITORY_FIELDS`, `UNATTRIBUTED_FIELDS`, `TARGET_FIELDS`, `EVIDENCE_FIELDS`, `LOGGED_FIELDS`, `INSTANCE_FIELDS`, `WITHOUT_EVIDENCE_FIELDS`. `complete` is false when any repository, instance or the host list carries an error.
+
+**Exit codes.** `0` complete; `1` report printed but a repository, the host list or a host read failed; `2` no report (usage error, outside a git repository, or a linked worktree with no derivable main checkout), stdout empty. Diagnostics go to stderr; `projctl --verbose activity --all` adds the root, skipped children, reason codes and per-host reads, never a URL.
+
+**Handlers:** `handlers/activity.py` — `ActivityHandler` (one directory, no GitLab or network); `handlers/activity_all.py` — `ActivityAllHandler`
 
 ### Pipeline Debugging
 
