@@ -45,6 +45,7 @@ projctl/
 │   ├── merge.py               # Merge MRs, single or stacked chain (GitLab)
 │   ├── mr_handler.py          # Create merge requests (GitLab)
 │   ├── pipeline_handler.py    # Debug failed pipeline jobs (GitLab)
+│   ├── planning_status.py     # Planning tree validation and workflow-state report (offline)
 │   ├── search.py              # Search operations (GitLab)
 │   ├── sync.py                # Planning folder sync (Google Drive)
 │   ├── timelog.py             # Report and log own time (GitLab)
@@ -58,6 +59,7 @@ projctl/
 │   ├── glab_runner.py         # GitLab CLI runner (glab)
 │   ├── logging_config.py
 │   ├── mr_builder.py
+│   ├── planning_tree.py       # Planning-shape walker shared by activity and planning status
 │   └── validation.py
 └── formatters/                # Output formatters
     ├── ticket_formatter.py
@@ -763,6 +765,44 @@ projctl activity --all [DATE] [--json] [--hours H]   # every git repository in t
 **Exit codes.** `0` complete; `1` report printed but a repository, the host list or a host read failed; `2` no report (usage error, outside a git repository, or a linked worktree with no derivable main checkout), stdout empty. Diagnostics go to stderr; `projctl --verbose activity --all` adds the root, skipped children, reason codes and per-host reads, never a URL.
 
 **Handlers:** `handlers/activity.py` — `ActivityHandler` (one directory, no GitLab or network); `handlers/activity_all.py` — `ActivityAllHandler`
+
+### Planning Status
+
+Read the `planning/` tree's workflow state, or list every malformed record in it. Offline, read-only: git is the only subprocess, no `Config` is constructed, and nothing is written.
+
+```bash
+projctl planning verify                  # validate; list each malformed record with the fix to make
+projctl planning status                  # one item per entry of the "## Active" section, as a table
+projctl planning status --all --json     # every issue folder, as one JSON object
+```
+
+`planning/` is read at the main checkout's root, from a linked worktree too, while git runs in the working directory (branch and changed paths come from there). A linked worktree of a `--separate-git-dir` repository falls back to its own toplevel, finds no `planning/` and exits 2.
+
+**Exit codes.** `0` every record valid; `1` a record is malformed (`status` prints every finding on stderr and no report, `verify` prints them on stdout); `2` could not read: usage error, git missing, outside a git work tree, no `planning/`, an unreadable path, or `git status` failing after every record validates (`status` only). Exit 2 takes precedence: no finding is printed beside it. Without `--verbose`, the same tree gives byte-identical output.
+
+**Values pass through verbatim.** `phase` is the `**Status:**` value of the nearest `status.md`; `design`, `design_review` and `code_review` are those files' `**Status:**` values. The package compares none of them to a literal; only the ledger's four values (`open`, `covered`, `waived`, `out-of-scope`) are known.
+
+**Closed list of checked records** (validated over the whole tree whatever the scope; a finding is `path[:line]: problem — fix`):
+
+| Rule | Record |
+|------|--------|
+| R1 | `planning/progress.md` exists |
+| R2 | exactly one `**Last Updated:**` line with a value |
+| R3 | exactly one line reads `## Active` |
+| R4 | each non-blank Active line is an entry (`- `, a backticked `planning/` path, text) or indented below one |
+| R5 | each entry path resolves to a distinct existing folder inside `planning/` |
+| R6 | no folder the walker rejects (date-shaped, zero-id, over six digits, or a digit-led non-`<N>-<slug>` name inside `issues/`) |
+| R7 | `design.md`, `design-review.md`, `code-review.md` carry a `**Status:**` value within the first 20 lines |
+| R8 | every `status.md` from a validated folder up to its goal folder carries one (`**State:**` is not read) |
+| R9 | `observed-failures.md` has at least one entry, each with exactly one `**Status:**` of the four values |
+| R10 | no code fence is left open in `progress.md` or a ledger, and no ledger `## ` line sits inside a fence |
+| R11 | every file read decodes as UTF-8 |
+
+**JSON.** One object with the keys in `REPORT_FIELDS` (`repo`, `scope`, `updated`, `branch`, `changed`, `items`); each item has the keys in `ITEM_FIELDS` (`folder`, `note`, `phase`, `design`, `design_review`, `code_review`, `open_failures`). A null means only that a file, an entry or a branch does not exist. `branch` is null on a detached HEAD; a rename lists its new path in `changed`.
+
+**Shared walker.** `utils/planning_tree.py` → `walk()` resolves the three planning shapes (3-layer `issues/<N>-<slug>/`, 2-layer `<goal>/<N>-<slug>/`, and the unnumbered `issues/<slug>/`) and yields file, folder and unlistable records; `activity` counts its file records, so both commands read the same shapes.
+
+**Handler:** `handlers/planning_status.py` — `PlanningStatusHandler` (`verify()`, `report()`)
 
 ### Pipeline Debugging
 

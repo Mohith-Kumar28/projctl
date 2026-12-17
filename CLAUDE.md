@@ -39,11 +39,13 @@ projctl/
 │   ├── search.py        # Search operations
 │   ├── comment.py       # Post MR comments
 │   ├── mr_handler.py    # Create merge requests
+│   ├── planning_status.py # Planning tree validation and workflow-state report
 │   └── timelog.py       # Report and log own time
 ├── utils/               # Shared utilities
 │   ├── config_migration.py
 │   ├── git_helpers.py
 │   ├── logging_config.py
+│   ├── planning_tree.py # Planning-shape walker shared with activity
 │   └── validation.py
 └── formatters/          # Output formatters
 ```
@@ -534,6 +536,16 @@ The printed grand total is always the sum of the report's own rows, never the se
 `timelog` (both forms) runs with no config file present anywhere. `cmd_timelog` is the only command that constructs `Config` and tolerates its `FileNotFoundError` — every *other* command that needs `Config` hard-fails on that same exception (`cmd_wiki` and `cmd_comment` are not counterexamples either way: neither constructs a `Config` at all). Report needs no `default_group` or project scope; `add` resolves project scope from the git remote instead, and both forms are GitLab-only by nature with their own host guards (`currentUser` null check for report; the git-remote host check described above for `add`).
 
 **Handler:** `handlers/timelog.py` — `TimelogHandler` class
+
+### Planning Status
+
+```bash
+projctl planning verify                 # list every malformed planning record with the fix to make
+projctl planning status                 # in-flight work (the "## Active" entries of planning/progress.md)
+projctl planning status --all --json    # every issue folder, as JSON
+```
+
+Offline and read-only (git is the only subprocess). `status` validates first and prints no report on a malformed record. Exit 0 valid, 1 malformed record (every finding printed), 2 could not read. Full reference: `projctl/CLAUDE.md`, "Planning Status".
 
 ### Planning Folder Synchronization
 

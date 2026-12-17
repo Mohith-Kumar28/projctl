@@ -23,6 +23,12 @@ from .exceptions import PlatformError
 from .formatters import format_fix_mr_batch
 from .handlers.activity import ActivityHandler
 from .handlers.activity_all import DEFAULT_HOURS, ActivityAllHandler, validate_hours
+from .handlers.planning_status import (
+    SCOPE_ACTIVE,
+    SCOPE_ALL,
+    PlanningRecordError,
+    PlanningStatusHandler,
+)
 from .handlers.artifacts_handler import ArtifactsHandler
 from .handlers.comment import cmd_comment
 from .handlers.ci_lint import CiLintHandler
@@ -2039,6 +2045,72 @@ def cmd_activity(args) -> int:
         return 1
 
 
+def _add_planning_subparser(subparsers: argparse._SubParsersAction) -> None:
+    """Register the 'planning' subcommand with status/verify sub-subcommands."""
+    p = subparsers.add_parser(
+        "planning",
+        help="Read and verify the planning/ tree's workflow state (offline, read-only)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  planning verify
+  planning status
+  planning status --all --json
+
+Both commands read the planning directory at the main checkout's root and write nothing;
+git is the only subprocess and no config file is needed. 'status' reports one
+item per entry of the '## Active' section of the progress file, or every
+issue folder with --all, after running the same validation as 'verify'.
+
+Exit 0: every record valid. Exit 1: a record is malformed; every finding is
+printed ('status' on stderr, 'verify' on stdout) with the fix to make, and
+'status' prints no report. Exit 2: could not read (usage error, git missing,
+outside a git work tree, no planning/ directory, an unreadable path, or
+'git status' failing).
+        """,
+    )
+    sub = p.add_subparsers(dest="planning_command", required=True)
+    status_p = sub.add_parser(
+        "status",
+        help="Report the workflow state of the in-flight work",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    status_p.add_argument(
+        "--all", action="store_true", help="Report every issue folder, not only Active entries"
+    )
+    status_p.add_argument(
+        "--json", action="store_true", help="Emit one JSON object instead of a table"
+    )
+    sub.add_parser(
+        "verify",
+        help="List every malformed planning record with the fix to make",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+
+def cmd_planning(args) -> int:
+    """Handle the 'planning' subcommand: 0 valid, 1 malformed record, 2 could not read."""
+    handler = PlanningStatusHandler()
+    verifying = args.planning_command == "verify"
+    try:
+        if verifying:
+            validation = handler.verify()
+            print(f"planning valid: {len(validation.items)} folders validated")
+            return 0
+        report = handler.report(SCOPE_ALL if args.all else SCOPE_ACTIVE)
+    except PlanningRecordError as err:
+        print(err.render(), file=sys.stdout if verifying else sys.stderr)
+        return 1
+    except PlatformError as err:
+        logger.error("Error: %s", err)
+        return 2
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        report.print_table()
+    return 0
+
+
 def _add_ci_subparser(subparsers: argparse._SubParsersAction) -> None:
     """Register the 'ci' subcommand group."""
     p = subparsers.add_parser(
@@ -2378,6 +2450,7 @@ def _register_subparsers(subparsers: argparse._SubParsersAction) -> None:
     _add_resolve_subparser(subparsers)
     _add_timelog_subparser(subparsers)
     _add_activity_subparser(subparsers)
+    _add_planning_subparser(subparsers)
     _add_ci_subparser(subparsers)
     _add_labels_subparser(subparsers)
     _add_config_subparser(subparsers)
@@ -2440,6 +2513,8 @@ Examples:
   %(prog)s activity
   %(prog)s activity 2026-08-05 --json
   %(prog)s activity --all --json
+  %(prog)s planning verify
+  %(prog)s planning status --all --json
   %(prog)s pipeline-debug
   %(prog)s pipeline-debug --job-name ota-e2e
   %(prog)s artifacts --job-id 12345 --path .build-12345/server.stdout
@@ -2491,6 +2566,7 @@ Documentation:
         "resolve": cmd_resolve,
         "timelog": cmd_timelog,
         "activity": cmd_activity,
+        "planning": cmd_planning,
         "ci": cmd_ci,
         "labels": cmd_labels,
         "config": cmd_config,
