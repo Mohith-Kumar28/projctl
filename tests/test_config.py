@@ -1058,13 +1058,80 @@ class TestGetDefaultMrReviewers:
 # ---------------------------------------------------------------------------
 
 
+def _linked_worktree(sandbox) -> tuple[Path, Path]:
+    """A committed repository and a linked worktree attached to it."""
+    repo = sandbox.init_repo()
+    sandbox.git(repo, "commit", "-q", "--allow-empty", "-m", "init")
+    linked = sandbox.root / "linked"
+    sandbox.git(repo, "worktree", "add", "-q", "-b", "wt", str(linked))
+    return repo, linked
+
+
 class TestConfigSearchPaths:
     """Tests for the config_search_paths() module-level helper."""
 
-    def test_returns_four_entries(self) -> None:
-        """config_search_paths() returns exactly 4 (path, label) tuples."""
+    def test_returns_the_cwd_and_user_entries(self) -> None:
+        """Four entries in a main checkout, six in a linked worktree.
+
+        The extra two are the main checkout's project-local paths, which a
+        worktree needs because the project config is usually untracked.
+        """
         paths = config_search_paths()
-        assert len(paths) == 4
+        assert len(paths) in (4, 6)
+
+    def test_a_linked_worktree_searches_the_main_checkout_after_its_own(
+        self, sandbox, monkeypatch
+    ) -> None:
+        """The main checkout's project config comes after this worktree's own.
+
+        Both come before the user-wide configs: a project's own config, even
+        from the checkout the worktree was made from, outranks the user's.
+        """
+        repo, linked = _linked_worktree(sandbox)
+        monkeypatch.chdir(linked)
+
+        paths = [path.resolve() for path, _ in config_search_paths()]
+
+        assert paths.index((linked / "projctl.yaml").resolve()) < paths.index(
+            (repo / "projctl.yaml").resolve()
+        )
+        assert paths.index((repo / "projctl.yaml").resolve()) < paths.index(
+            (Path.home() / ".config" / "projctl" / "config.yaml").resolve()
+        )
+
+    def test_a_linked_worktree_loads_the_main_checkouts_config(
+        self, sandbox, monkeypatch, new_config_data
+    ) -> None:
+        """A worktree with no config of its own uses the main checkout's."""
+        repo, linked = _linked_worktree(sandbox)
+        (repo / "projctl.yaml").write_text(yaml.dump(new_config_data), encoding="utf-8")
+        monkeypatch.chdir(linked)
+
+        assert Config().loaded_config_path == repo / "projctl.yaml"
+
+    def test_a_worktree_config_wins_over_the_main_checkout(
+        self, sandbox, monkeypatch, new_config_data
+    ) -> None:
+        """A project config in the worktree itself takes precedence."""
+        repo, linked = _linked_worktree(sandbox)
+        (repo / "projctl.yaml").write_text(yaml.dump(new_config_data), encoding="utf-8")
+        (linked / "projctl.yaml").write_text(yaml.dump(new_config_data), encoding="utf-8")
+        monkeypatch.chdir(linked)
+
+        assert Config().loaded_config_path == linked / "projctl.yaml"
+
+    def test_the_missing_config_error_lists_the_main_checkout(
+        self, sandbox, monkeypatch
+    ) -> None:
+        """The error names every location searched, the main checkout included."""
+        repo, linked = _linked_worktree(sandbox)
+        monkeypatch.chdir(linked)
+
+        with pytest.raises(FileNotFoundError) as raised:
+            Config()
+
+        assert str(repo / "projctl.yaml") in str(raised.value)
+        assert str(repo / "glab_config.yaml") in str(raised.value)
 
     def test_all_entries_are_tuples_of_path_and_str(self) -> None:
         """Every entry is a (Path, str) tuple."""
