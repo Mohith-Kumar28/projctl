@@ -25,26 +25,91 @@ _LEGACY_CONFIG_NAMES: frozenset[str] = frozenset({"glab_config.yaml"})
 PROJECT_LOCAL_CONFIG_NAMES: tuple[str, str] = ("glab_config.yaml", "projctl.yaml")
 
 
+def _linked_worktree_root(start: Path) -> Optional[Path]:
+    """Return the root of the linked worktree `start` is in, or None.
+
+    A linked worktree's `.git` is a file pointing at the main checkout's
+    repository; the main checkout's own `.git` is a directory. Nothing else
+    is probed, so the common case costs no git call.
+    """
+    for directory in (start, *start.parents):
+        dot_git = directory / ".git"
+        if dot_git.is_dir():
+            return None
+        if dot_git.is_file():
+            return directory
+    return None
+
+
+def _main_checkout_search_paths() -> list[tuple[Path, str]]:
+    """Project-local config paths of the main checkout, from a linked worktree.
+
+    A linked worktree shares the main checkout's repository but not its
+    untracked files, and the project config is usually untracked, so it lives
+    only in the main checkout. Empty everywhere else: a main checkout's own
+    paths are in the search order already, and outside a work tree there is
+    no main checkout to ask for.
+    """
+    try:
+        cwd = Path.cwd()
+    except OSError:
+        return []
+    if _linked_worktree_root(cwd) is None:
+        return []
+    try:
+        main_root = get_repo_root(context="the config search")
+    except PlatformError:
+        return []
+    if cwd.resolve().is_relative_to(main_root):
+        return []
+    legacy_name, preferred_name = PROJECT_LOCAL_CONFIG_NAMES
+    return [
+        (main_root / legacy_name, f"{main_root / legacy_name} (main checkout, legacy)"),
+        (
+            main_root / preferred_name,
+            f"{main_root / preferred_name} (main checkout, preferred)",
+        ),
+    ]
+
+
+def _search_entries() -> list[tuple[Path, str, bool]]:
+    """The search order as (path, label, project_local), first found wins.
+
+    The project-local flag is what lets find_config_file() pass over a project
+    file that only opts out of the guard, whether that file is this worktree's
+    or the main checkout's.
+    """
+    legacy_name, preferred_name = PROJECT_LOCAL_CONFIG_NAMES
+    entries: list[tuple[Path, str, bool]] = [
+        (Path.cwd() / legacy_name, f"./{legacy_name} (project-local, legacy)", True),
+        (Path.cwd() / preferred_name, f"./{preferred_name} (project-local, preferred)", True),
+    ]
+    entries += [(path, label, True) for path, label in _main_checkout_search_paths()]
+    entries += [
+        (
+            Path.home() / ".config" / "projctl" / "config.yaml",
+            "~/.config/projctl/config.yaml (user config)",
+            False,
+        ),
+        (
+            Path.home() / ".config" / "glab_config.yaml",
+            "~/.config/glab_config.yaml (user config, legacy)",
+            False,
+        ),
+    ]
+    return entries
+
+
 def config_search_paths() -> list[tuple[Path, str]]:
     """Return the default config search paths with human-readable labels.
 
     Returns:
         List of (path, label) pairs in priority order (first found wins).
-        Does not include the --config explicit-path option.
+        Does not include the --config explicit-path option. From a linked
+        worktree it also carries the main checkout's project-local paths,
+        after this worktree's own and before the user-wide ones.
     """
-    legacy_name, preferred_name = PROJECT_LOCAL_CONFIG_NAMES
-    return [
-        (Path.cwd() / legacy_name, f"./{legacy_name} (project-local, legacy)"),
-        (Path.cwd() / preferred_name, f"./{preferred_name} (project-local, preferred)"),
-        (
-            Path.home() / ".config" / "projctl" / "config.yaml",
-            "~/.config/projctl/config.yaml (user config)",
-        ),
-        (
-            Path.home() / ".config" / "glab_config.yaml",
-            "~/.config/glab_config.yaml (user config, legacy)",
-        ),
-    ]
+    return [(path, label) for path, label, _ in _search_entries()]
 
 
 def probe_project_config(root: Path) -> Optional[Path]:
@@ -68,11 +133,10 @@ def _holds_only_guard_keys(path: Path) -> bool:
 
 def find_config_file() -> Optional[Path]:
     """The config the search order selects, passing over a project file that only opts out."""
-    for position, (candidate, _) in enumerate(config_search_paths()):
+    for candidate, _label, project_local in _search_entries():
         if not candidate.exists():
             continue
-        is_project_local = position < len(PROJECT_LOCAL_CONFIG_NAMES)
-        if is_project_local and _holds_only_guard_keys(candidate):
+        if project_local and _holds_only_guard_keys(candidate):
             continue
         return candidate
     return None
