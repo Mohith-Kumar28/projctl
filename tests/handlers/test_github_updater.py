@@ -93,3 +93,56 @@ class TestUpdatePrLabelValidation:
         # Act / Assert — validation must not raise for an allowed label
         updater.update_pr("7", labels_add=["type::bug"])
         mock_run.assert_not_called()
+
+
+class TestUpdateDescription:
+    """--description sets the issue or PR body, or says what it would set."""
+
+    @patch("subprocess.run")
+    def test_issue_description_sets_the_body(self, mock_run: Mock, tmp_path: Path) -> None:
+        """`update issue N --description TEXT` reaches gh as --body TEXT."""
+        mock_run.return_value = Mock(returncode=0, stdout="", stderr="")
+        updater = GithubUpdater(_config_without_allowed(tmp_path), dry_run=False)
+
+        updater.update_issue("42", description="A new body")
+
+        command = mock_run.call_args[0][0]
+        assert command[-3:] == ["edit", "42", "--body"] or "--body" in command
+        assert command[command.index("--body") + 1] == "A new body"
+
+    @patch("subprocess.run")
+    def test_pr_description_sets_the_body(self, mock_run: Mock, tmp_path: Path) -> None:
+        """The same flag works on a pull request."""
+        mock_run.return_value = Mock(returncode=0, stdout="", stderr="")
+        updater = GithubUpdater(_config_without_allowed(tmp_path), dry_run=False)
+
+        updater.update_pr("7", description="A new body")
+
+        command = mock_run.call_args[0][0]
+        assert command[command.index("--body") + 1] == "A new body"
+
+    @patch("subprocess.run")
+    def test_empty_description_clears_the_body(
+        self, mock_run: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An empty description is a body the caller asked to set, not a no-op."""
+        updater = GithubUpdater(_config_without_allowed(tmp_path), dry_run=True)
+
+        updater.update_issue("42", description="")
+
+        assert "--body" in capsys.readouterr().out
+        mock_run.assert_not_called()
+
+    @patch("subprocess.run")
+    def test_dry_run_reports_the_description_change(
+        self, mock_run: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """--dry-run prints the edit it would make instead of printing nothing."""
+        updater = GithubUpdater(_config_without_allowed(tmp_path), dry_run=True)
+
+        updater.update_issue("42", description="A new body")
+
+        printed = capsys.readouterr().out
+        assert "gh issue edit 42" in printed
+        assert "--body" in printed
+        mock_run.assert_not_called()

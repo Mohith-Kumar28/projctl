@@ -40,6 +40,7 @@ class GithubUpdater:
         *,
         state: Optional[str] = None,
         title: Optional[str] = None,
+        description: Optional[str] = None,
         labels_add: Optional[List[str]] = None,
         labels_remove: Optional[List[str]] = None,
         assignee: Optional[str] = None,
@@ -51,6 +52,7 @@ class GithubUpdater:
             ref: Issue reference — plain number, or with '#' prefix.
             state: 'close' or 'reopen'.
             title: New title.
+            description: New body, or None to leave unchanged.
             labels_add: Labels to add.
             labels_remove: Labels to remove.
             assignee: GitHub username to assign.
@@ -67,6 +69,7 @@ class GithubUpdater:
             number,
             state=state,
             title=title,
+            description=description,
             labels_add=labels_add,
             labels_remove=labels_remove,
             assignee=assignee,
@@ -79,6 +82,7 @@ class GithubUpdater:
         *,
         state: Optional[str] = None,
         title: Optional[str] = None,
+        description: Optional[str] = None,
         labels_add: Optional[List[str]] = None,
         labels_remove: Optional[List[str]] = None,
         assignee: Optional[str] = None,
@@ -91,6 +95,7 @@ class GithubUpdater:
             ref: PR reference — plain number, or with '!' or '#' prefix.
             state: 'close' or 'reopen'.
             title: New title.
+            description: New body, or None to leave unchanged.
             labels_add: Labels to add.
             labels_remove: Labels to remove.
             assignee: GitHub username to assign.
@@ -108,6 +113,7 @@ class GithubUpdater:
             number,
             state=state,
             title=title,
+            description=description,
             labels_add=labels_add,
             labels_remove=labels_remove,
             assignee=assignee,
@@ -165,8 +171,9 @@ class GithubUpdater:
         *,
         state: Optional[str],
         title: Optional[str],
-        labels_add: Optional[List[str]],
-        labels_remove: Optional[List[str]],
+        description: Optional[str] = None,
+        labels_add: Optional[List[str]] = None,
+        labels_remove: Optional[List[str]] = None,
         assignee: Optional[str] = None,
         reviewer: Optional[str] = None,
         milestone: Optional[str] = None,
@@ -178,6 +185,7 @@ class GithubUpdater:
             number: Bare number string.
             state: 'close' or 'reopen', or None.
             title: New title, or None.
+            description: New body, or None to leave unchanged.
             labels_add: Labels to add.
             labels_remove: Labels to remove.
             assignee: Username to assign, or None.
@@ -195,6 +203,11 @@ class GithubUpdater:
 
         if title:
             edit_cmd.extend(["--title", title])
+
+        # `is not None`, not truthiness: an empty string is a body the caller
+        # asked to set, and testing it for truth would drop the flag silently.
+        if description is not None:
+            edit_cmd.extend(["--body", description])
 
         if labels_add or labels_remove:
             current = self._current_labels(resource, number) if not self.dry_run else []
